@@ -36,6 +36,13 @@ class DummyLoss(nn.Module):
         return torch.cosine_similarity(a.flatten(1), b.flatten(1)).mean()
 
 
+class DummyLoss2(nn.Module):
+    """第二路，换个形式，用来验双路。"""
+
+    def forward(self, a, b):
+        return -(a - b).pow(2).mean()
+
+
 def main() -> int:
     torch.manual_seed(0)
     scheme = AnchorScheme(key=bytes.fromhex("42" * 32), size=224, patch=16)
@@ -83,19 +90,37 @@ def main() -> int:
     check("恢复错误数 == 溢出数", int((xr != x_u8).sum()) == ov,
           f"{ov} 个（{ov / x_u8.size * 100:.2f}%）")
 
-    print("\n[5] 训练一步")
+    print("\n[5] 训练一步（单路）")
     gen.train()
     opt = torch.optim.Adam(gen.parameters(), lr=2e-4)
     tr = AnchorTrainer(gen, scheme, DummyLoss(), nn.Identity(), opt, torch.device("cpu"))
-    loss0, d0 = tr.forward(x)
-    loss0.backward()
+    v0, d0 = tr.step(x)
     grad = sum(p.grad.abs().sum().item() for p in gen.parameters() if p.grad is not None)
     opt.step()
     opt.zero_grad(set_to_none=True)
     loss1, _ = tr.forward(x)
     check("反向传播有梯度", grad > 0, f"梯度总量 {grad:.4f}")
-    check("一步后损失下降", loss1.item() < loss0.item(),
-          f"{loss0.item():.6f} → {loss1.item():.6f}")
+    check("一步后损失下降", loss1.item() < v0[0],
+          f"{v0[0]:.6f} → {loss1.item():.6f}")
+
+    print("\n[5b] 双路：分别反向 == 合成一张图反向")
+    # 两路各自 backward 后的梯度，必须与直接 sum().backward() 完全一致
+    g2 = AnchorGenerator(eps=EPS, patch=16)
+    g2.load_state_dict(gen.state_dict())
+    g2.train()
+    crits = [(0.5, DummyLoss()), (0.5, DummyLoss2())]
+    t2 = AnchorTrainer(g2, scheme, crits, nn.Identity(),
+                       torch.optim.SGD(g2.parameters(), lr=0), torch.device("cpu"))
+    torch.manual_seed(7); t2.step(x)
+    g_split = torch.cat([p.grad.flatten() for p in g2.parameters() if p.grad is not None])
+
+    g2.zero_grad(set_to_none=True)
+    torch.manual_seed(7)
+    loss_joint, _ = t2.forward(x)
+    loss_joint.backward()
+    g_joint = torch.cat([p.grad.flatten() for p in g2.parameters() if p.grad is not None])
+    rel = ((g_split - g_joint).norm() / g_joint.norm().clamp_min(1e-12)).item()
+    check("两种反向方式梯度一致", rel < 1e-4, f"相对差 {rel:.2e}")
     eval_loss, eval_delta = tr.eval_probe(x)
     check("eval 模式探针可用", isinstance(eval_loss, float),
           f"train {loss1.item():.6f} vs eval {eval_loss:.6f}")

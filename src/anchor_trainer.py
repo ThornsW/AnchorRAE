@@ -46,14 +46,16 @@ class AnchorTrainer:
         self,
         generator: nn.Module,
         scheme,
-        criterion: nn.Module,
+        criteria,
         normalize: Callable[[torch.Tensor], torch.Tensor],
         optimizer: torch.optim.Optimizer,
         device: torch.device,
     ) -> None:
         self.generator = generator
         self.scheme = scheme
-        self.criterion = criterion
+        # 统一成 [(权重, 损失), ...]。单路就是一个元素，双路两个
+        self.criteria = ([(1.0, criteria)] if isinstance(criteria, nn.Module)
+                         else list(criteria))
         self.normalize = normalize
         self.optimizer = optimizer
         self.device = device
@@ -62,13 +64,41 @@ class AnchorTrainer:
         self.index = scheme.torch_indices(device)
         self.mask = scheme.torch_mask(device)
 
-    def forward(self, img: torch.Tensor):
-        """一次前向，返回 (损失, δ)。δ 已经乘过掩码。"""
+    def make_adv(self, img: torch.Tensor):
+        """种子 → δ → 对抗图。返回 (对抗图, δ)。"""
         z = self.scheme.seed(img, index=self.index)
         delta = self.generator(z) * self.mask
-        adv = torch.clamp(img + delta, 0.0, 1.0)
-        loss = self.criterion(self.normalize(img), self.normalize(adv))
+        return torch.clamp(img + delta, 0.0, 1.0), delta
+
+    def forward(self, img: torch.Tensor):
+        """不做反向时用：返回 (加权总损失, δ)。"""
+        adv, delta = self.make_adv(img)
+        img_n, adv_n = self.normalize(img), self.normalize(adv)
+        loss = sum(w * c(img_n, adv_n) for w, c in self.criteria)
         return loss, delta
+
+    def step(self, img: torch.Tensor):
+        """一次完整的前向 + 反向，返回 (各路损失值, δ)。
+
+        **不把多路损失合成一张计算图。** 做法是在对抗图处切断：每一路各自反向到
+        `adv` 就释放自己那张图，最后用累加的梯度一次性穿过生成器。
+
+        这样显存峰值 = 生成器 + **一份** ViT，而不是生成器 + 两份 ViT。双路时
+        大约省 10 GB —— 直接决定 batch 32 能不能在 32 GB 卡上跑完整方法。
+        数学上与直接 `sum(losses).backward()` 完全等价。
+        """
+        adv, delta = self.make_adv(img)
+        probe = adv.detach().requires_grad_(True)     # 切断点
+        img_n = self.normalize(img)
+
+        values = []
+        for w, crit in self.criteria:
+            loss = crit(img_n, self.normalize(probe))
+            (w * loss).backward()                     # 只穿这一路的 ViT，然后释放
+            values.append(loss.item())
+
+        adv.backward(probe.grad)                      # 累加的梯度一次性穿生成器
+        return values, delta
 
     @torch.no_grad()
     def eval_probe(self, img: torch.Tensor):
@@ -119,16 +149,21 @@ class AnchorTrainer:
         metrics_path = os.path.join(run_dir, "metrics.jsonl")
         running, t0 = 0.0, time.time()
 
+        n_parts = len(self.criteria)
+        running_parts = [0.0] * n_parts
         data = cycle(loader)
         for step in range(start_step, max_steps):
             img, _ = next(data)
             img = img.to(self.device, non_blocking=True)
 
             self.optimizer.zero_grad(set_to_none=True)
-            loss, delta = self.forward(img)
-            loss.backward()
+            values, delta = self.step(img)
             self.optimizer.step()
-            running += loss.item()
+
+            total = sum(w * v for (w, _), v in zip(self.criteria, values))
+            running += total
+            for i, v in enumerate(values):
+                running_parts[i] += v
 
             if (step + 1) % log_every == 0 or step + 1 == max_steps:
                 n = log_every if (step + 1) % log_every == 0 else (step + 1 - start_step) % log_every
@@ -144,20 +179,24 @@ class AnchorTrainer:
                     "per_image_ratio_train": delta_stats(delta)["per_image_ratio"],
                     "sec_per_step": (time.time() - t0) / max(n, 1),
                 }
+                if n_parts > 1:      # 双路时分别记，方便看两路是否失衡
+                    rec["loss_parts"] = [p / max(n, 1) for p in running_parts]
                 if torch.cuda.is_available():
                     rec["vram_gb"] = torch.cuda.max_memory_allocated() / 2**30
 
                 with open(metrics_path, "a", encoding="utf-8") as f:
                     f.write(json.dumps(rec) + "\n")
+                parts = (f"  [{' '.join(f'{p:.3f}' for p in rec['loss_parts'])}]"
+                         if n_parts > 1 else "")
                 log.info(
-                    f"step {step + 1}/{max_steps}  loss {rec['loss']:.4f}"
+                    f"step {step + 1}/{max_steps}  loss {rec['loss']:.4f}{parts}"
                     f"  (eval {rec['loss_eval_mode']:.4f})"
                     f"  逐图占比 {rec['per_image_ratio']:.4f}"
-                    f"  (train模式 {rec['per_image_ratio_train']:.4f})"
                     f"  溢出 {rec['overflow'] * 100:.2f}%"
                     f"  {rec['sec_per_step']:.3f}s/步"
                 )
                 running, t0 = 0.0, time.time()
+                running_parts = [0.0] * n_parts
 
             if (step + 1) % ckpt_every == 0 or step + 1 == max_steps:
                 self.save(os.path.join(run_dir, "last.pth"), step + 1)

@@ -26,8 +26,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 from anchor import AnchorScheme  # noqa: E402
 from anchor_data import create_dataloader  # noqa: E402
 from anchor_generator import AnchorGenerator  # noqa: E402
-from evaluation import (collect, fooling_rate, load_target,  # noqa: E402
-                        pairings, reversibility)
+from evaluation import (attack_metrics, build_label_map, collect,  # noqa: E402
+                        load_target, pairings, reversibility)
 
 DEFAULT_TARGETS = [
     "resnet50",                      # CNN
@@ -91,8 +91,17 @@ def main():
     loader = create_dataloader(root=args.data, size=cfg["size"], shuffle=True,
                                batch_size=args.batch_size, num_workers=args.num_workers,
                                drop_last=False)
-    imgs, deltas = collect(generator, scheme, loader, device, args.num_images)
+    imgs, deltas, labels = collect(generator, scheme, loader, device, args.num_images)
     del generator
+
+    # ImageFolder 的类别索引 → ImageNet-1k 索引，用来算 ASR。映射不上的图不计入准确率
+    label_map = build_label_map(loader.dataset.classes)
+    labels_1k = label_map[labels]
+    n_ok = int((labels_1k >= 0).sum())
+    print(f"标签映射   : {n_ok}/{len(labels_1k)} 张图能对上 ImageNet-1k 类别")
+    if n_ok == 0:
+        labels_1k = None
+        print("⚠ 全部映射失败，只报愚弄率")
     torch.cuda.empty_cache() if device.type == "cuda" else None
 
     # ---------- 端到端可逆性 ----------
@@ -109,13 +118,6 @@ def main():
 
     # ---------- A/B/C ----------
     variants = pairings(deltas, seed=args.seed)
-    print("\n" + "=" * 66)
-    print(f"A/B/C 置换检验 —— 愚弄率（{len(imgs)} 张图，越高越强）")
-    print("=" * 66)
-    header = f"{'目标模型':<32}" + "".join(f"{k.split()[0]:>10}" for k in variants)
-    print(header + f"{'A−C':>10}")
-    print("-" * len(header + " " * 10))
-
     results = {}
     for name in args.targets:
         try:
@@ -123,40 +125,67 @@ def main():
         except Exception as e:
             print(f"  {name:<30} 加载失败: {str(e)[:40]}")
             continue
-        rates = {k: fooling_rate(model, normalize, imgs, d, device, args.batch_size)
-                 for k, d in variants.items()}
-        results[name] = rates
+        results[name] = {k: attack_metrics(model, normalize, imgs, d, device,
+                                           labels_1k, args.batch_size)
+                         for k, d in variants.items()}
         del model
         torch.cuda.empty_cache() if device.type == "cuda" else None
 
-        vals = list(rates.values())
-        print(f"  {name:<30}" + "".join(f"{v * 100:9.2f}%" for v in vals)
-              + f"{(vals[0] - vals[2]) * 100:+9.2f}%")
+    if not results:
+        return
 
-    if results:
-        mean = [sum(r[k] for r in results.values()) / len(results) for k in variants]
-        print("-" * len(header + " " * 10))
-        print(f"  {'平均':<30}" + "".join(f"{v * 100:9.2f}%" for v in mean)
+    keys = list(variants)
+
+    def table(metric: str, title: str, note: str) -> list[float]:
+        print("\n" + "=" * 74)
+        print(f"{title}（{len(imgs)} 张图，越高越强）")
+        print(f"  {note}")
+        print("=" * 74)
+        print(f"  {'目标模型':<30}{'干净acc':>9}" + "".join(f"{k.split()[0]:>9}" for k in keys)
+              + f"{'A−C':>10}")
+        print("-" * 74)
+        for n, r in results.items():
+            v = [r[k][metric] for k in keys]
+            ca = r[keys[0]].get("clean_acc")
+            print(f"  {n:<30}{f'{ca*100:.2f}%' if ca is not None else '—':>9}"
+                  + "".join(f"{x * 100:8.2f}%" for x in v)
+                  + f"{(v[0] - v[2]) * 100:+9.2f}%")
+        mean = [sum(r[k][metric] for r in results.values()) / len(results) for k in keys]
+        ca = [r[keys[0]].get("clean_acc") for r in results.values()]
+        cam = sum(ca) / len(ca) if all(c is not None for c in ca) else None
+        print("-" * 74)
+        print(f"  {'平均':<30}{f'{cam*100:.2f}%' if cam is not None else '—':>9}"
+              + "".join(f"{x * 100:8.2f}%" for x in mean)
               + f"{(mean[0] - mean[2]) * 100:+9.2f}%")
+        return mean
 
-        out = args.checkpoint.parent / "eval.json"
-        # 必须显式 UTF-8：中文 Windows 的默认编码是 GBK，写出来的文件换台机器读不了
-        out.write_text(json.dumps(
-            {"checkpoint": str(args.checkpoint), "num_images": len(imgs),
-             "fooling_rate": results}, indent=2, ensure_ascii=False), encoding="utf-8")
-        print(f"\n结果已写入 {out}")
+    has_labels = "asr" in next(iter(results.values()))[keys[0]]
+    if has_labels:
+        table("asr", "ASR —— 对抗样本被分错的比例",
+              "RAE 这条线（RAEncoder / SRAE）的口径。含模型自身的基础错误率")
+        table("asr_cond", "条件 ASR —— 干净图本来分对、被攻击打错的比例",
+              "最严格的口径，剔除了模型自身的错误")
+    mean_fool = table("fooling", "愚弄率 —— top-1 预测改变的比例",
+                      "dSVA 的口径，不需要标签。跟 dSVA 的数字对比要用这个")
 
-        gap = mean[0] - mean[2]
-        print("\n" + "=" * 66)
-        print(f"A − C = {gap * 100:+.2f} 个百分点")
-        if gap > 0.05:
-            print("→ 逐图适配确实有效，锚点机制带来了真实的攻击增益。")
-        elif gap > 0.01:
-            print("→ 有增益但不大。需要更多图或更长训练才能确认。")
-        else:
-            print("→ 打乱配对几乎无影响，说明 δ 的逐图变化对攻击没有贡献。")
-            print("  方案的价值只剩安全性，需要重新考虑定位。")
-        print("=" * 66)
+    out = args.checkpoint.parent / "eval.json"
+    # 必须显式 UTF-8：中文 Windows 的默认编码是 GBK，写出来的文件换台机器读不了
+    out.write_text(json.dumps(
+        {"checkpoint": str(args.checkpoint), "num_images": len(imgs),
+         "metrics": results}, indent=2, ensure_ascii=False), encoding="utf-8")
+    print(f"\n结果已写入 {out}")
+
+    gap = mean_fool[0] - mean_fool[2]
+    print("\n" + "=" * 74)
+    print(f"A − C = {gap * 100:+.2f} 个百分点（愚弄率口径）")
+    if gap > 0.05:
+        print("→ 逐图适配确实有效，锚点机制带来了真实的攻击增益。")
+    elif gap > 0.01:
+        print("→ 有增益但不大。需要更多图或更长训练才能确认。")
+    else:
+        print("→ 打乱配对几乎无影响，说明 δ 的逐图变化对攻击没有贡献。")
+        print("  方案的价值只剩安全性，需要重新考虑定位。")
+    print("=" * 74)
 
 
 if __name__ == "__main__":

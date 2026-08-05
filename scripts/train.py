@@ -51,11 +51,16 @@ def parse_args():
     p.add_argument("--patch", type=int, default=16, help="分块边长，16 → m=196")
 
     # 代理模型（dSVA 的默认配置）
-    p.add_argument("--model", type=str, default="dino_vitb16")
+    p.add_argument("--model", nargs="+", default=["dino_vitb16"],
+                   help="一个 = 单路；两个 = 双路。dSVA 的联合配置是 "
+                        "`--model dino_vitb16 mae_vitb16`")
     p.add_argument("--vit-stride", type=int, default=16,
                    help="ViT 的 patch stride，跟锚点分块无关，别混")
     p.add_argument("--layer", type=int, default=10, help="倒数第二层")
-    p.add_argument("--facet", type=str, default="key", help="DINO 用 key，MAE 用 query")
+    p.add_argument("--facet", nargs="+", default=None,
+                   help="每个模型的 facet。默认按 dSVA：MAE 用 query，其余用 key")
+    p.add_argument("--weights", nargs="+", type=float, default=None,
+                   help="每路的权重。默认均分（双路即 λ=0.5，与 dSVA 一致）")
     p.add_argument("--attn-layer", type=int, default=10, help="设为 -1 关掉注意力加权")
 
     # 训练
@@ -78,7 +83,15 @@ def parse_args():
 def main():
     args = parse_args()
 
-    run_id = (f"anchor_{args.model}_m{(args.size // args.patch) ** 2}"
+    # dSVA 的约定：MAE 取 query facet，DINO 取 key
+    facets = args.facet or ["query" if "mae" in m else "key" for m in args.model]
+    weights = args.weights or [1.0 / len(args.model)] * len(args.model)
+    if not len(args.model) == len(facets) == len(weights):
+        raise SystemExit(f"--model/--facet/--weights 数量不一致："
+                         f"{len(args.model)}/{len(facets)}/{len(weights)}")
+
+    tag = "-".join(m.replace("_vitb16", "") for m in args.model)
+    run_id = (f"anchor_{tag}_m{(args.size // args.patch) ** 2}"
               f"_eps{args.eps}_bs{args.batch_size}_{get_timestamp()}")
     run_dir = setup_run(args.seed, args.save_dir, run_id, args=vars(args))
 
@@ -91,22 +104,27 @@ def main():
 
     scheme = AnchorScheme(key=bytes.fromhex(args.key), size=args.size, patch=args.patch)
     generator = AnchorGenerator(eps=args.eps / 255.0, patch=args.patch).to(device)
-    vit = ViT.from_pretrained(args.model, stride=args.vit_stride).to(device)
-    criterion = SVALoss(model=vit, layer=args.layer, facet=args.facet,
-                        attn_layer=args.attn_layer)
+
+    # 每个代理模型一条损失。双路时 AnchorTrainer 会分别反向，显存只占一份 ViT
+    criteria = []
+    for name, facet, w in zip(args.model, facets, weights):
+        vit = ViT.from_pretrained(name, stride=args.vit_stride).to(device)
+        criteria.append((w, SVALoss(model=vit, layer=args.layer, facet=facet,
+                                    attn_layer=args.attn_layer)))
     optimizer = torch.optim.Adam(generator.parameters(), lr=args.lr)
     loader = create_dataloader(
         root=args.data, size=args.size, augment=args.augment,
         batch_size=args.batch_size, num_workers=args.num_workers,
     )
 
-    trainer = AnchorTrainer(generator, scheme, criterion, NORMALIZE, optimizer, device)
+    trainer = AnchorTrainer(generator, scheme, criteria, NORMALIZE, optimizer, device)
     start_step = trainer.load(args.resume) if args.resume else 0
 
     print(f"\n运行目录 : {run_dir}")
     print(f"锚点     : m = {scheme.m}（占全图 {scheme.m / args.size**2 * 100:.2f}%），"
           f"种子 {scheme.grid}×{scheme.grid}")
-    print(f"代理模型 : {args.model}  layer {args.layer}  facet {args.facet}")
+    for name, facet, w in zip(args.model, facets, weights):
+        print(f"代理模型 : {name:<14} layer {args.layer}  facet {facet:<6} 权重 {w}")
     print(f"步数     : {start_step} → {args.max_steps}\n")
 
     trainer.train(loader, run_dir, max_steps=args.max_steps,

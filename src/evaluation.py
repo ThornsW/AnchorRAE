@@ -20,11 +20,21 @@
 - A ≈ C → 变化只是噪声，攻击增益不存在，卖点只剩安全性
 - B → 通用扰动的参照线
 
-## 攻击强度用什么指标
+## 攻击强度用两个指标
 
-**愚弄率（fooling rate）**：目标模型 top-1 预测发生改变的图片比例。与 dSVA 一致，
-且**不需要真值标签** —— 正好匹配本方案「面向无标注数据集」的设定。
+| | 定义 | 谁在用 | 含不含模型自身的错误 |
+|---|---|---|---|
+| **愚弄率** | top-1 预测**改变**的比例 | dSVA | 不含 |
+| **ASR** | 对抗样本**被分错**的比例（= 1 − 对抗准确率） | RAEncoder、SRAE 等 RAE 这条线 | **含** |
+
+两个都报。ASR 数值更高但包含了模型本身约 20% 的基础错误率，愚弄率更保守但不是这个
+领域的惯用报法。同时给出干净准确率，读者可以自行判断。
+
+ASR 需要真值标签：数据集目录名（`000_spiny_lobster`）映射到 ImageNet-1k 的类别索引，
+靠 `timm.data.ImageNetInfo` 的类别描述做字符串匹配，见 `build_label_map`。
 """
+
+import re
 
 import numpy as np
 import torch
@@ -34,6 +44,36 @@ from anchor import protect, quantize, recover
 from dsva_utils import get_logger, progress
 
 log = get_logger(__name__)
+
+
+def build_label_map(classes: list[str]) -> torch.Tensor:
+    """ImageFolder 的类别索引 → ImageNet-1k 类别索引。
+
+    目录名形如 `000_spiny_lobster`（`prepare_imagenet100.py` 生成，取类名逗号前第一段）。
+    ImageNet-1k 每个类有多个别名，全部 sanitize 后建索引再匹配。
+
+    Returns:
+        长度为 len(classes) 的 int64 张量，匹配不上的位置为 -1。
+    """
+    from timm.data import ImageNetInfo
+
+    info = ImageNetInfo("imagenet-1k")
+    alias: dict[str, int] = {}
+    for i in range(info.num_classes()):
+        for part in info.index_to_description(i).split(","):
+            key = re.sub(r"[^a-z0-9]+", "_", part.strip().lower()).strip("_")
+            alias.setdefault(key, i)
+
+    out = torch.full((len(classes),), -1, dtype=torch.long)
+    for j, c in enumerate(classes):
+        name = c.split("_", 1)[1] if "_" in c and c.split("_", 1)[0].isdigit() else c
+        idx = alias.get(name)
+        if idx is not None:
+            out[j] = idx
+    miss = int((out < 0).sum())
+    if miss:
+        log.warning(f"{miss}/{len(classes)} 个类别没能映射到 ImageNet-1k，这些图不计入 ASR")
+    return out
 
 
 @torch.no_grad()
@@ -53,9 +93,9 @@ def collect(generator, scheme, loader, device, num_images: int):
     mask = scheme.torch_mask(device)
     eps_int = int(round(generator.eps * 255))
 
-    imgs, deltas = [], []
+    imgs, deltas, labels = [], [], []
     total = 0
-    for img, _ in progress(loader, desc="生成扰动"):
+    for img, y in progress(loader, desc="生成扰动"):
         img = img.to(device, non_blocking=True).float()      # 锁 fp32
         z = scheme.seed(img, index=index)
         delta = generator(z) * mask
@@ -63,6 +103,7 @@ def collect(generator, scheme, loader, device, num_images: int):
         d_int = torch.clamp(torch.round(delta * 255.0), -eps_int, eps_int)
         imgs.append((img * 255.0).round().to(torch.uint8).cpu())
         deltas.append(d_int.to(torch.int8).cpu())
+        labels.append(y)
 
         total += img.shape[0]
         if total >= num_images:
@@ -70,8 +111,9 @@ def collect(generator, scheme, loader, device, num_images: int):
 
     imgs = torch.cat(imgs)[:num_images]
     deltas = torch.cat(deltas)[:num_images]
+    labels = torch.cat(labels)[:num_images]
     log.info(f"收集了 {len(imgs)} 张图，δ 取值范围 [{deltas.min()}, {deltas.max()}]")
-    return imgs, deltas
+    return imgs, deltas, labels
 
 
 def derangement(n: int, seed: int = 0) -> torch.Tensor:
@@ -97,9 +139,23 @@ def pairings(deltas: torch.Tensor, seed: int = 0) -> dict[str, torch.Tensor]:
 
 
 @torch.no_grad()
-def fooling_rate(model, normalize, imgs_u8, deltas, device, batch_size: int = 64) -> float:
-    """目标模型 top-1 预测改变的比例。不需要真值标签。"""
-    changed, total = 0, 0
+def attack_metrics(model, normalize, imgs_u8, deltas, device,
+                   labels_1k=None, batch_size: int = 64) -> dict[str, float]:
+    """一次前向算出全部攻击指标。
+
+    Args:
+        labels_1k: (N,) ImageNet-1k 真值标签，-1 表示该图不计入准确率。
+            传 None 则只算愚弄率。
+
+    Returns:
+        fooling:   top-1 预测改变的比例（dSVA 的口径，不需要标签）
+        clean_acc: 干净图的 top-1 准确率
+        adv_acc:   对抗图的 top-1 准确率
+        asr:       1 − adv_acc，对抗样本被分错的比例（RAE 这条线的口径）
+        asr_cond:  在「干净图本来分对」的子集上，被攻击成功的比例
+    """
+    changed = total = 0
+    clean_ok = adv_ok = valid = cond_ok = 0
     for i in range(0, len(imgs_u8), batch_size):
         x = imgs_u8[i:i + batch_size].to(device).float() / 255.0
         d = deltas[i:i + batch_size].to(device).float() / 255.0
@@ -108,7 +164,32 @@ def fooling_rate(model, normalize, imgs_u8, deltas, device, batch_size: int = 64
         p_adv = model(normalize(adv)).argmax(1)
         changed += (p_clean != p_adv).sum().item()
         total += len(x)
-    return changed / max(total, 1)
+
+        if labels_1k is not None:
+            y = labels_1k[i:i + batch_size].to(device)
+            m = y >= 0                                  # 排除没映射上的类别
+            c_ok, a_ok = (p_clean == y) & m, (p_adv == y) & m
+            clean_ok += c_ok.sum().item()
+            adv_ok += a_ok.sum().item()
+            cond_ok += (c_ok & ~a_ok).sum().item()      # 本来对、被打错
+            valid += m.sum().item()
+
+    out = {"fooling": changed / max(total, 1)}
+    if labels_1k is not None and valid:
+        out |= {
+            "clean_acc": clean_ok / valid,
+            "adv_acc": adv_ok / valid,
+            "asr": 1.0 - adv_ok / valid,
+            "asr_cond": cond_ok / max(clean_ok, 1),
+        }
+    return out
+
+
+@torch.no_grad()
+def fooling_rate(model, normalize, imgs_u8, deltas, device, batch_size: int = 64) -> float:
+    """只要愚弄率时的简写。"""
+    return attack_metrics(model, normalize, imgs_u8, deltas, device,
+                          None, batch_size)["fooling"]
 
 
 def reversibility(imgs_u8: torch.Tensor, deltas: torch.Tensor, scheme) -> dict[str, float]:
