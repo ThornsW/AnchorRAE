@@ -1,0 +1,13 @@
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.ipynb_checkpoints/
+
+# data, runs and downloaded weights
+data/
+datasets/
+outputs/
+checkpoints/
+*.pth
+*.zip

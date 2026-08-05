@@ -1,0 +1,118 @@
+"""AnchorRAE 训练入口。
+
+第 1 次实验（建立退化基线，不加 L_key）：
+
+    python scripts/train.py --data data/imagenet100/train --max-steps 40000
+
+冒烟测试（只验证跑不跑得起来）：
+
+    python scripts/train.py --data data/imagenet100/train --max-steps 300 --log-every 20
+
+续训：
+
+    python scripts/train.py --data data/imagenet100/train --resume outputs/runs/<run_dir>/last.pth
+
+上机第一件事先验证 5090 的核函数能跑（Blackwell 需要 CUDA 12.8+ 的构建）：
+
+    python -c "import torch; print(torch.cuda.get_device_capability()); \
+               x=torch.randn(4096,4096,device='cuda'); print((x@x).sum().item())"
+"""
+
+import argparse
+import sys
+from pathlib import Path
+
+import torch
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
+
+from anchor import AnchorScheme  # noqa: E402
+from anchor_data import NORMALIZE, create_dataloader  # noqa: E402
+from anchor_generator import AnchorGenerator  # noqa: E402
+from anchor_trainer import AnchorTrainer  # noqa: E402
+from losses import SVALoss  # noqa: E402
+from model import ViT  # noqa: E402
+from dsva_utils import get_timestamp, setup_run  # noqa: E402
+
+
+def parse_args():
+    p = argparse.ArgumentParser(description=__doc__,
+                                formatter_class=argparse.RawDescriptionHelpFormatter)
+    # 数据
+    p.add_argument("--data", type=str, required=True, help="训练集目录（ImageFolder 结构）")
+    p.add_argument("--size", type=int, default=224)
+    p.add_argument("--augment", action="store_true",
+                   help="随机裁剪+翻转。只有小数据集才需要，ImageNet-100 规模下不用")
+    p.add_argument("--batch-size", type=int, default=32, help="与 dSVA 对齐，改了要跟着调 lr")
+    p.add_argument("--num-workers", type=int, default=8)
+
+    # 锚点
+    p.add_argument("--key", type=str, default="42" * 32, help="密钥（十六进制）")
+    p.add_argument("--patch", type=int, default=16, help="分块边长，16 → m=196")
+
+    # 代理模型（dSVA 的默认配置）
+    p.add_argument("--model", type=str, default="dino_vitb16")
+    p.add_argument("--vit-stride", type=int, default=16,
+                   help="ViT 的 patch stride，跟锚点分块无关，别混")
+    p.add_argument("--layer", type=int, default=10, help="倒数第二层")
+    p.add_argument("--facet", type=str, default="key", help="DINO 用 key，MAE 用 query")
+    p.add_argument("--attn-layer", type=int, default=10, help="设为 -1 关掉注意力加权")
+
+    # 训练
+    p.add_argument("--eps", type=int, default=10, help="8 位尺度上的扰动上界")
+    p.add_argument("--lr", type=float, default=2e-4, help="dSVA 和 RAEncoder 都用这个值")
+    p.add_argument("--max-steps", type=int, default=40000,
+                   help="按步数不按 epoch。dSVA 的 1 epoch ≈ 40000 步")
+    p.add_argument("--log-every", type=int, default=100)
+    p.add_argument("--ckpt-every", type=int, default=2000, help="覆盖式保存 last.pth 的间隔")
+    p.add_argument("--keep-every", type=int, default=0,
+                   help="额外保留不被覆盖的 step_XXXXXX.pth，0 = 关闭。想事后评估中间步数才需要")
+    p.add_argument("--resume", type=str, default=None)
+
+    p.add_argument("--seed", type=int, default=42)
+    p.add_argument("--device", type=str, default="cuda")
+    p.add_argument("--save-dir", type=str, default="outputs/runs")
+    return p.parse_args()
+
+
+def main():
+    args = parse_args()
+
+    run_id = (f"anchor_{args.model}_m{(args.size // args.patch) ** 2}"
+              f"_eps{args.eps}_bs{args.batch_size}_{get_timestamp()}")
+    run_dir = setup_run(args.seed, args.save_dir, run_id, args=vars(args))
+
+    device = torch.device(args.device if torch.cuda.is_available() else "cpu")
+    if device.type == "cuda":
+        # 训练不需要可重现，TF32 是几乎白送的加速。
+        # 注意：保护和恢复必须锁 fp32，否则 δ 会在量化边界翻。
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
+
+    scheme = AnchorScheme(key=bytes.fromhex(args.key), size=args.size, patch=args.patch)
+    generator = AnchorGenerator(eps=args.eps / 255.0, patch=args.patch).to(device)
+    vit = ViT.from_pretrained(args.model, stride=args.vit_stride).to(device)
+    criterion = SVALoss(model=vit, layer=args.layer, facet=args.facet,
+                        attn_layer=args.attn_layer)
+    optimizer = torch.optim.Adam(generator.parameters(), lr=args.lr)
+    loader = create_dataloader(
+        root=args.data, size=args.size, augment=args.augment,
+        batch_size=args.batch_size, num_workers=args.num_workers,
+    )
+
+    trainer = AnchorTrainer(generator, scheme, criterion, NORMALIZE, optimizer, device)
+    start_step = trainer.load(args.resume) if args.resume else 0
+
+    print(f"\n运行目录 : {run_dir}")
+    print(f"锚点     : m = {scheme.m}（占全图 {scheme.m / args.size**2 * 100:.2f}%），"
+          f"种子 {scheme.grid}×{scheme.grid}")
+    print(f"代理模型 : {args.model}  layer {args.layer}  facet {args.facet}")
+    print(f"步数     : {start_step} → {args.max_steps}\n")
+
+    trainer.train(loader, run_dir, max_steps=args.max_steps,
+                  log_every=args.log_every, ckpt_every=args.ckpt_every,
+                  keep_every=args.keep_every, start_step=start_step)
+
+
+if __name__ == "__main__":
+    main()
