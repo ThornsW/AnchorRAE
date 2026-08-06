@@ -29,8 +29,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 from anchor import AnchorScheme  # noqa: E402
 from anchor_data import NORMALIZE, create_dataloader  # noqa: E402
 from anchor_generator import AnchorGenerator  # noqa: E402
+from anchor_losses import build_criterion  # noqa: E402
 from anchor_trainer import AnchorTrainer  # noqa: E402
-from losses import SVALoss  # noqa: E402
 from model import ViT  # noqa: E402
 from dsva_utils import get_timestamp, setup_run  # noqa: E402
 
@@ -66,6 +66,11 @@ def parse_args():
     p.add_argument("--weights", nargs="+", type=float, default=None,
                    help="每路的权重。默认均分（双路即 λ=0.5，与 dSVA 一致）")
     p.add_argument("--attn-layer", type=int, default=10, help="设为 -1 关掉注意力加权")
+    p.add_argument("--loss", choices=["cosine", "infonce"], default="cosine",
+                   help="cosine = dSVA 原版（默认）；infonce = RAEncoder 那种对比损失，"
+                        "多用同批其他图当负样本。**两者的损失值不可比**")
+    p.add_argument("--infonce-temp", type=float, default=0.1,
+                   help="InfoNCE 的温度 τ，只在 --loss infonce 时生效")
 
     # 训练
     p.add_argument("--eps", type=int, default=10, help="8 位尺度上的扰动上界")
@@ -102,8 +107,10 @@ def main():
     # τ=1 和 seed 输入是默认值，不进目录名，保持与已有 run 的命名一致
     temp_tag = "" if args.tanh_temp == 1.0 else f"_t{args.tanh_temp:g}"
     in_tag = "" if args.gen_input == "seed" else f"_{args.gen_input}in"
+    loss_tag = "" if args.loss == "cosine" else f"_{args.loss}"
     run_id = (f"anchor_{tag}_m{(args.size // args.patch) ** 2}"
-              f"_eps{args.eps}{temp_tag}{in_tag}_bs{args.batch_size}_{get_timestamp()}")
+              f"_eps{args.eps}{temp_tag}{in_tag}{loss_tag}"
+              f"_bs{args.batch_size}_{get_timestamp()}")
     run_dir = setup_run(args.seed, args.save_dir, run_id, args=vars(args))
 
     device = torch.device(args.device if torch.cuda.is_available() else "cpu")
@@ -122,8 +129,9 @@ def main():
     criteria = []
     for name, facet, w in zip(args.model, facets, weights):
         vit = ViT.from_pretrained(name, stride=args.vit_stride).to(device)
-        criteria.append((w, SVALoss(model=vit, layer=args.layer, facet=facet,
-                                    attn_layer=args.attn_layer)))
+        criteria.append((w, build_criterion(args.loss, model=vit, layer=args.layer,
+                                            facet=facet, attn_layer=args.attn_layer,
+                                            temperature=args.infonce_temp)))
     optimizer = torch.optim.Adam(generator.parameters(), lr=args.lr)
     loader = create_dataloader(
         root=args.data, size=args.size, augment=args.augment,
@@ -141,6 +149,9 @@ def main():
     if args.gen_input == "image":
         print("⚠️ 诊断模式 : 生成器吃干净图（等价 dSVA）。**这个配置不可逆** —— "
               "恢复端拿不到干净图，产出的扰动减不回去。只用来当参照系。")
+    if args.loss != "cosine":
+        print(f"损失     : {args.loss}（τ = {args.infonce_temp}）"
+              f"　⚠️ 损失值与 cosine 不可比，好坏只能跑评估判断")
     for name, facet, w in zip(args.model, facets, weights):
         print(f"代理模型 : {name:<14} layer {args.layer}  facet {facet:<6} 权重 {w}")
     print(f"步数     : {start_step} → {args.max_steps}\n")

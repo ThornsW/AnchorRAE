@@ -6,6 +6,7 @@ torch.hub 下载 —— 验证的是我们自己写的部分：锚点方案、�
     python scripts/smoke_test.py
 """
 
+import math
 import sys
 from pathlib import Path
 
@@ -237,6 +238,88 @@ def main() -> int:
     check("A/B/C 与可逆性的键全是 ASCII", not bad, "、".join(bad) or "无中文键")
     check("每个键都有对应的中文显示名",
           set(pair_keys) <= set(PAIRING_LABELS) and set(rev_keys) <= set(REVERSIBILITY_LABELS))
+
+    print("\n[10] 自监督评估线的 kNN")
+    from ssl_eval import knn_accuracy, ssl_metrics  # noqa: E402
+    torch.manual_seed(0)
+    n_img, n_cls, dim = 400, 10, 64
+    lab = torch.arange(n_img) % n_cls
+    centers = torch.nn.functional.normalize(torch.randn(n_cls, dim), dim=1)
+    bank = torch.nn.functional.normalize(centers[lab] + 0.25 * torch.randn(n_img, dim), dim=1)
+    rand = torch.nn.functional.normalize(torch.randn(n_img, dim), dim=1)
+
+    a_self = knn_accuracy(bank, lab, bank, n_cls)
+    a_rand = knn_accuracy(bank, lab, rand, n_cls)
+    check("好特征能被 kNN 分对", a_self > 0.9, f"{a_self * 100:.1f}%")
+    check("随机特征掉到随机基线", a_rand < 1.5 / n_cls,
+          f"{a_rand * 100:.1f}%（基线 {100 / n_cls:.0f}%）")
+    # 不排除自己的话，受保护图永远先匹配到它自己的干净版本 → 恒等于满分
+    check("必须排除自己，否则恒为 100%",
+          knn_accuracy(bank, lab, bank, n_cls, exclude_self=False) == 1.0)
+    check("底库与查询不等长时会报错",
+          _raises(lambda: knn_accuracy(bank, lab, bank[:10], n_cls)))
+
+    class _Enc(nn.Module):
+        def forward(self, t):
+            return t.flatten(1)[:, :dim]
+
+    r = ssl_metrics(_Enc(), nn.Identity(), (torch.rand(32, 3, 32, 32) * 255).to(torch.uint8),
+                    {"A": torch.zeros(32, 3, 32, 32, dtype=torch.int8)},
+                    torch.arange(32) % 4, torch.device("cpu"), batch_size=8)
+    check("端到端返回 clean_acc 与各组指标",
+          set(r) == {"clean_acc", "A"} and set(r["A"]) == {"acc", "asr", "asr_cond", "cos"})
+    check("零扰动时特征余弦为 1", abs(r["A"]["cos"] - 1.0) < 1e-4, f"{r['A']['cos']:.4f}")
+    check("零扰动时条件 ASR 为 0", r["A"]["asr_cond"] == 0.0, f"{r['A']['asr_cond']:.4f}")
+    check("asr 与 acc 互补", abs(r["A"]["acc"] + r["A"]["asr"] - 1.0) < 1e-9)
+
+    print("\n[11] InfoNCE 损失")
+    from anchor_losses import SVAInfoNCELoss, build_criterion  # noqa: E402
+    from losses import SVALoss  # noqa: E402
+
+    class _FakeViT:
+        """冒充 ViT，只提供 get_feats_and_attn，避免下载真模型。
+
+        形状按真实的来：特征 (B, 1, N, D)（CLS 已剔除），注意力 (B, heads, N+1, N+1)。
+        """
+
+        def get_feats_and_attn(self, t, layer, facet, attn_layer):
+            b = t.shape[0]
+            feats = t.reshape(b, -1)[:, :n_tok * d_tok].reshape(b, 1, n_tok, d_tok)
+            attn = (torch.rand(b, 6, n_tok + 1, n_tok + 1) if attn_layer >= 0 else None)
+            return feats, attn
+
+    n_tok, d_tok, bsz = 16, 8, 6
+    torch.manual_seed(0)
+    crit = SVAInfoNCELoss(_FakeViT(), layer=10, facet="key", attn_layer=-1)
+    base = torch.rand(bsz, 3, 32, 32)
+
+    check("build_criterion 认得两种损失",
+          isinstance(build_criterion("cosine", _FakeViT(), 10, "key", -1), SVALoss)
+          and isinstance(build_criterion("infonce", _FakeViT(), 10, "key", -1),
+                         SVAInfoNCELoss))
+    check("未知损失名会报错", _raises(lambda: build_criterion("bce", _FakeViT(), 10, "key", -1)))
+
+    # 受保护图 == 干净图 = 攻击完全失败。此时「自己对自己」的相似度必然是全场最高，
+    # 损失应该取到最大值 —— 任何扰动都只会把它压低
+    same = crit(base, base.clone()).item()
+    others = [crit(base, torch.rand_like(base)).item() for _ in range(5)]
+    check("没攻击时损失取到最大值", same > max(others),
+          f"{same:.4f} > 最大的扰动值 {max(others):.4f}")
+    check("特征被推开后损失下降", max(others) < same - 0.5,
+          f"{same:.4f} → {sum(others) / len(others):.4f}")
+    # log-softmax 的值域：上界 0；下界是「自己 −1、别人 +1」的极端，即 −2/τ − log B
+    floor = -2 / crit.temperature - math.log(bsz)
+    check("损失落在 log-softmax 的值域内", all(floor <= v <= 0 for v in [same, *others]),
+          f"[{floor:.2f}, 0]")
+
+    adv = torch.rand_like(base).requires_grad_(True)
+    crit(base, adv).backward()
+    check("梯度能传到受保护图", adv.grad is not None and adv.grad.abs().sum() > 0,
+          f"梯度总量 {adv.grad.abs().sum():.4f}")
+
+    # 注意力加权那条支路也要能跑通（形状对不上会在这里炸）
+    crit_attn = SVAInfoNCELoss(_FakeViT(), layer=10, facet="key", attn_layer=10)
+    check("带注意力加权时形状对得上", isinstance(crit_attn(base, base.clone()).item(), float))
 
     failed = [n for n, ok in checks if not ok]
     print(f"\n{'=' * 60}")
