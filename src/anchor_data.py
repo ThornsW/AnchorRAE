@@ -47,14 +47,27 @@ def create_dataloader(
     num_workers: int = 8,
     pin_memory: bool = True,
     drop_last: bool = True,
+    seed: int | None = None,
 ) -> DataLoader:
     """按 ImageFolder 结构读数据：root/<类名>/*.JPEG
 
     drop_last 默认开 —— δ 的跨图统计和 BatchNorm 都不喜欢忽大忽小的批次。
+
+    Args:
+        seed: 打乱顺序的随机种子。**评估必须传**：评估只取前 N 张图，不定种子的话
+            每次抽到的是不同的 N 张，两次结果会差约 0.5 个百分点。训练不用传 ——
+            `setup_run` 已经设过全局种子，而且中途改了会让新旧 run 的数据顺序对不上。
     """
     dataset = ImageFolder(root=root, transform=build_transform(size, augment))
     log.info(f"{root} 下找到 {len(dataset)} 张图，{len(dataset.classes)} 类"
              f"{'（已开启随机增强）' if augment else ''}")
+
+    generator = None
+    if shuffle and seed is not None:
+        import torch
+
+        generator = torch.Generator().manual_seed(seed)
+
     return DataLoader(
         dataset,
         batch_size=batch_size,
@@ -63,4 +76,5 @@ def create_dataloader(
         pin_memory=pin_memory,
         drop_last=drop_last,
         persistent_workers=num_workers > 0,
+        generator=generator,
     )

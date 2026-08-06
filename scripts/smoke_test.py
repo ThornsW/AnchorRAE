@@ -43,6 +43,49 @@ class DummyLoss2(nn.Module):
         return -(a - b).pow(2).mean()
 
 
+def _raises(fn) -> bool:
+    try:
+        fn()
+    except Exception:
+        return True
+    return False
+
+
+def dataloader_is_seeded() -> tuple[bool, str]:
+    """建一个临时的 ImageFolder，验证同一个 seed 抽到的是同一批图。
+
+    评估只取前 N 张，抽图顺序不定的话两次结果会差约 0.5 个百分点 —— 论文里的数字
+    必须能复现，所以这条要守住。每张图填一个唯一的常数值，用均值当指纹认图。
+    """
+    import tempfile
+
+    import numpy as np
+    from PIL import Image
+
+    from anchor_data import create_dataloader
+
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        for c in range(2):
+            (root / f"{c:03d}_cls").mkdir()
+            for i in range(8):
+                value = c * 100 + i * 10          # 每张图一个唯一灰度值
+                Image.fromarray(np.full((64, 64, 3), value, dtype=np.uint8)).save(
+                    root / f"{c:03d}_cls" / f"{i}.png")
+
+        def order(seed: int) -> torch.Tensor:
+            loader = create_dataloader(str(root), size=32, batch_size=4, num_workers=0,
+                                       pin_memory=False, drop_last=False, seed=seed)
+            return torch.cat([b.mean(dim=(1, 2, 3)) for b, _ in loader])
+
+        a1, a2, b = order(1), order(1), order(2)
+
+    same = torch.equal(a1, a2)
+    differs = not torch.equal(a1, b)
+    return same and differs, ("同 seed 同顺序 ✓，异 seed 异顺序 ✓" if same and differs
+                              else f"同 seed 一致={same}，异 seed 不同={differs}")
+
+
 def main() -> int:
     torch.manual_seed(0)
     scheme = AnchorScheme(key=bytes.fromhex("42" * 32), size=224, patch=16)
@@ -134,6 +177,66 @@ def main() -> int:
     check("溢出率在 [0,1]", 0.0 <= o <= 1.0, f"{o * 100:.2f}%")
     check("PSNR 下界可算", recovery_psnr_bound(o, EPS) > 0,
           f"{recovery_psnr_bound(o, EPS):.2f} dB")
+
+    print("\n[7] tanh 温度 τ")
+    g_t1 = AnchorGenerator(eps=EPS, patch=16).eval()
+    g_t4 = AnchorGenerator(eps=EPS, patch=16, tanh_temp=4.0).eval()
+    check("默认 τ = 1.0 —— 在跑的实验和老 checkpoint 都不受影响", g_t1.tanh_temp == 1.0)
+    check("τ 不进 state_dict，老 checkpoint 直接能加载",
+          set(g_t4.state_dict()) == set(g_t1.state_dict()))
+    g_t4.load_state_dict(g_t1.state_dict())      # 同一套权重，只差 τ
+    with torch.no_grad():
+        d_t1, d_t4 = g_t1(z) * mask, g_t4(z) * mask
+    check("τ > 1 让 |δ| 变小（离饱和区更远）", bool(d_t4.abs().mean() < d_t1.abs().mean()),
+          f"|δ| 均值 {d_t1.abs().mean():.5f} → {d_t4.abs().mean():.5f}")
+    s1 = delta_stats(d_t1, eps=EPS)["saturation_eps"]
+    s4 = delta_stats(d_t4, eps=EPS)["saturation_eps"]
+    check("saturation_eps 跟着降", s4 <= s1, f"{s1:.4f} → {s4:.4f}")
+    check("不传 eps 就没有 saturation_eps", "saturation_eps" not in delta_stats(d_t1))
+
+    print("\n[7b] 干净图输入（诊断模式，不可逆）")
+    g_img = AnchorGenerator(eps=EPS, patch=16, input_mode="image").eval()
+    tr_img = AnchorTrainer(g_img, scheme, DummyLoss(), nn.Identity(),
+                           torch.optim.SGD(g_img.parameters(), lr=0), torch.device("cpu"))
+    with torch.no_grad():
+        adv_img, d_img = tr_img.make_adv(x)
+    check("吃 224×224 干净图不报错", tuple(d_img.shape) == x.shape, str(tuple(d_img.shape)))
+    check("δ 仍不越 ε 界", bool((d_img.abs() <= EPS + 1e-6).all()),
+          f"max |δ| = {d_img.abs().max():.5f}")
+    check("锚点掩码照样生效", bool((d_img[:, :, ys, xs] == 0).all()))
+    check("权重结构与 seed 模式一致（两种模式可比）",
+          set(g_img.state_dict()) == set(gen.state_dict()))
+
+    # 两种模式的本质区别：δ 依赖图像的哪些部分。改一个**非锚点**像素 ——
+    # seed 模式必须纹丝不动（否则恢复端算不出同一个 δ，可逆性直接崩），
+    # image 模式必须跟着变（否则它就没吃到多出来的信息，这个对照就白做了）
+    anchors = {(int(a), int(b)) for a, b in scheme.coords}
+    py, px = next((i, j) for i in range(224) for j in range(224) if (i, j) not in anchors)
+    x2 = x.clone()
+    x2[0, :, py, px] = 1.0 - x2[0, :, py, px]
+    with torch.no_grad():
+        d_seed2 = g_t1(scheme.seed(x2, index=index)) * mask
+        d_img2 = g_img(x2) * mask
+    check("seed 模式：改非锚点像素 δ 不变（可逆性的根基）", torch.equal(d_t1, d_seed2))
+    check("image 模式：改非锚点像素 δ 会变（确实吃到了额外信息）",
+          not torch.equal(d_img, d_img2))
+    check("非法 input_mode 会报错",
+          _raises(lambda: AnchorGenerator(eps=EPS, patch=16, input_mode="noise")))
+
+    print("\n[8] 评估结果可重现")
+    check("抽图顺序只由 seed 决定", *dataloader_is_seeded())
+
+    print("\n[9] eval.json 的键必须是 ASCII")
+    # 中文键在 Windows 上会被按 GBK 写出，换台机器读就是乱码（m784 那份就废了）
+    from evaluation import (PAIRING_LABELS, REVERSIBILITY_LABELS,  # noqa: E402
+                            pairings, reversibility)
+    pair_keys = list(pairings(torch.zeros(4, 3, 8, 8, dtype=torch.int8)))
+    rev_keys = list(reversibility(torch.from_numpy(x_u8),
+                                  torch.from_numpy(d_int.astype("int8")), scheme))
+    bad = [k for k in pair_keys + rev_keys if not k.isascii()]
+    check("A/B/C 与可逆性的键全是 ASCII", not bad, "、".join(bad) or "无中文键")
+    check("每个键都有对应的中文显示名",
+          set(pair_keys) <= set(PAIRING_LABELS) and set(rev_keys) <= set(REVERSIBILITY_LABELS))
 
     failed = [n for n, ok in checks if not ok]
     print(f"\n{'=' * 60}")

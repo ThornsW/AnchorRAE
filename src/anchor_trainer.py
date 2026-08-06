@@ -65,8 +65,15 @@ class AnchorTrainer:
         self.mask = scheme.torch_mask(device)
 
     def make_adv(self, img: torch.Tensor):
-        """种子 → δ → 对抗图。返回 (对抗图, δ)。"""
-        z = self.scheme.seed(img, index=self.index)
+        """种子 → δ → 对抗图。返回 (对抗图, δ)。
+
+        `input_mode="image"` 时生成器直接吃干净图（dSVA 的做法）—— 那是不可逆的
+        诊断配置，只用来量「为了可逆牺牲了多少攻击强度」。
+        """
+        if getattr(self.generator, "input_mode", "seed") == "image":
+            z = img
+        else:
+            z = self.scheme.seed(img, index=self.index)
         delta = self.generator(z) * self.mask
         return torch.clamp(img + delta, 0.0, 1.0), delta
 
@@ -174,7 +181,7 @@ class AnchorTrainer:
                     "loss_eval_mode": eval_loss,
                     # 以下全部基于 eval 模式的 δ —— 训练模式的 dropout 会污染跨图统计
                     "overflow": overflow_rate(img, eval_delta),
-                    **delta_stats(eval_delta),
+                    **delta_stats(eval_delta, eps=getattr(self.generator, "eps", None)),
                     # 训练模式的值只留作参考，两者的差距 ≈ dropout 制造的假差异
                     "per_image_ratio_train": delta_stats(delta)["per_image_ratio"],
                     "sec_per_step": (time.time() - t0) / max(n, 1),

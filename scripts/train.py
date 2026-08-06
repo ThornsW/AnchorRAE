@@ -49,6 +49,10 @@ def parse_args():
     # 锚点
     p.add_argument("--key", type=str, default="42" * 32, help="密钥（十六进制）")
     p.add_argument("--patch", type=int, default=16, help="分块边长，16 → m=196")
+    p.add_argument("--gen-input", choices=["seed", "image"], default="seed",
+                   help="生成器吃什么。seed = 本方案（可逆）；"
+                        "image = 吃干净图，等价 dSVA。"
+                        "⚠️ image 不可逆，只用来量『为可逆付出的代价』，不能拿去保护数据")
 
     # 代理模型（dSVA 的默认配置）
     p.add_argument("--model", nargs="+", default=["dino_vitb16"],
@@ -65,6 +69,10 @@ def parse_args():
 
     # 训练
     p.add_argument("--eps", type=int, default=10, help="8 位尺度上的扰动上界")
+    p.add_argument("--tanh-temp", type=float, default=1.0,
+                   help="tanh 温度 τ：δ = ε·tanh(x/τ)。1.0 = 原行为。"
+                        "τ > 1 拉平曲线、缓解饱和，代价是网络可能放大 x 抵消掉，"
+                        "效果看 metrics.jsonl 里的 saturation_eps")
     p.add_argument("--lr", type=float, default=2e-4, help="dSVA 和 RAEncoder 都用这个值")
     p.add_argument("--max-steps", type=int, default=40000,
                    help="按步数不按 epoch。dSVA 的 1 epoch ≈ 40000 步")
@@ -91,8 +99,11 @@ def main():
                          f"{len(args.model)}/{len(facets)}/{len(weights)}")
 
     tag = "-".join(m.replace("_vitb16", "") for m in args.model)
+    # τ=1 和 seed 输入是默认值，不进目录名，保持与已有 run 的命名一致
+    temp_tag = "" if args.tanh_temp == 1.0 else f"_t{args.tanh_temp:g}"
+    in_tag = "" if args.gen_input == "seed" else f"_{args.gen_input}in"
     run_id = (f"anchor_{tag}_m{(args.size // args.patch) ** 2}"
-              f"_eps{args.eps}_bs{args.batch_size}_{get_timestamp()}")
+              f"_eps{args.eps}{temp_tag}{in_tag}_bs{args.batch_size}_{get_timestamp()}")
     run_dir = setup_run(args.seed, args.save_dir, run_id, args=vars(args))
 
     device = torch.device(args.device if torch.cuda.is_available() else "cpu")
@@ -103,7 +114,9 @@ def main():
         torch.backends.cudnn.allow_tf32 = True
 
     scheme = AnchorScheme(key=bytes.fromhex(args.key), size=args.size, patch=args.patch)
-    generator = AnchorGenerator(eps=args.eps / 255.0, patch=args.patch).to(device)
+    generator = AnchorGenerator(eps=args.eps / 255.0, patch=args.patch,
+                                tanh_temp=args.tanh_temp,
+                                input_mode=args.gen_input).to(device)
 
     # 每个代理模型一条损失。双路时 AnchorTrainer 会分别反向，显存只占一份 ViT
     criteria = []
@@ -123,6 +136,11 @@ def main():
     print(f"\n运行目录 : {run_dir}")
     print(f"锚点     : m = {scheme.m}（占全图 {scheme.m / args.size**2 * 100:.2f}%），"
           f"种子 {scheme.grid}×{scheme.grid}")
+    if args.tanh_temp != 1.0:
+        print(f"tanh 温度: τ = {args.tanh_temp}（评估时会从 env.json 自动读回，别手动传）")
+    if args.gen_input == "image":
+        print("⚠️ 诊断模式 : 生成器吃干净图（等价 dSVA）。**这个配置不可逆** —— "
+              "恢复端拿不到干净图，产出的扰动减不回去。只用来当参照系。")
     for name, facet, w in zip(args.model, facets, weights):
         print(f"代理模型 : {name:<14} layer {args.layer}  facet {facet:<6} 权重 {w}")
     print(f"步数     : {start_step} → {args.max_steps}\n")

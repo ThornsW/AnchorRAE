@@ -93,11 +93,15 @@ def collect(generator, scheme, loader, device, num_images: int):
     mask = scheme.torch_mask(device)
     eps_int = int(round(generator.eps * 255))
 
+    by_image = getattr(generator, "input_mode", "seed") == "image"
+    if by_image:
+        log.warning("生成器吃的是干净图（诊断模式）—— 这个配置不可逆，可逆性指标没有意义")
+
     imgs, deltas, labels = [], [], []
     total = 0
     for img, y in progress(loader, desc="生成扰动"):
         img = img.to(device, non_blocking=True).float()      # 锁 fp32
-        z = scheme.seed(img, index=index)
+        z = img if by_image else scheme.seed(img, index=index)
         delta = generator(z) * mask
 
         d_int = torch.clamp(torch.round(delta * 255.0), -eps_int, eps_int)
@@ -128,13 +132,22 @@ def derangement(n: int, seed: int = 0) -> torch.Tensor:
     return perm
 
 
+# 键一律用 ASCII —— 它们会原样进 eval.json，中文键在跨平台读写时踩过坑
+# （Windows 默认 GBK 写出的文件，Linux 按 UTF-8 读直接是乱码）。中文只用于显示。
+PAIRING_LABELS = {
+    "A": "逐图（本方案）",
+    "B": "通用（δ 的平均）",
+    "C": "错配（打乱对应）",
+}
+
+
 def pairings(deltas: torch.Tensor, seed: int = 0) -> dict[str, torch.Tensor]:
     """构造 A/B/C 三组扰动。B 的均值在整数域上重新量化，与实际部署一致。"""
     mean = deltas.float().mean(dim=0, keepdim=True).round().to(torch.int8)
     return {
-        "A 逐图（本方案）": deltas,
-        "B 通用（δ 的平均）": mean.expand_as(deltas),
-        "C 错配（打乱对应）": deltas[derangement(len(deltas), seed)],
+        "A": deltas,
+        "B": mean.expand_as(deltas),
+        "C": deltas[derangement(len(deltas), seed)],
     }
 
 
@@ -192,10 +205,23 @@ def fooling_rate(model, normalize, imgs_u8, deltas, device, batch_size: int = 64
                           None, batch_size)["fooling"]
 
 
+REVERSIBILITY_LABELS = {
+    "anchors_intact": "锚点未被改动",
+    "seed_readback": "种子可从 x_p 读回",
+    "error_from_overflow_only": "误差全部来自溢出",
+    "overflow_ratio": "溢出像素占比",
+    "recovery_error_ratio": "恢复错误像素占比",
+    "recovery_psnr": "恢复 PSNR",
+    "protected_psnr": "受保护图 PSNR",
+}
+
+
 def reversibility(imgs_u8: torch.Tensor, deltas: torch.Tensor, scheme) -> dict[str, float]:
     """端到端可逆性：保护 → 恢复 → 与原图逐位比对。
 
     这是真正的验收 —— 走的是 uint8 整数通路，包含量化和截断，和实际部署一致。
+
+    键名见 `REVERSIBILITY_LABELS`：前两个是 bool，后面是数值。
     """
     x = imgs_u8.numpy()
     d = deltas.numpy().astype(np.float32)
@@ -211,14 +237,14 @@ def reversibility(imgs_u8: torch.Tensor, deltas: torch.Tensor, scheme) -> dict[s
     wrong = int((xr != x).sum())
 
     return {
-        "锚点未被改动": bool(np.array_equal(x[:, :, ys, xs], xp[:, :, ys, xs])),
-        "种子可从 x_p 读回": bool(np.array_equal(
+        "anchors_intact": bool(np.array_equal(x[:, :, ys, xs], xp[:, :, ys, xs])),
+        "seed_readback": bool(np.array_equal(
             scheme.seed(x / 255.0), scheme.seed(xp / 255.0))),
-        "溢出像素占比": overflow / x.size,
-        "恢复错误像素占比": wrong / x.size,
-        "误差全部来自溢出": wrong == overflow,
-        "恢复 PSNR": psnr(xr, x),        # 目标：越高越好，∞ 表示逐位无损
-        "受保护图 PSNR": psnr(xp, x),    # 隐蔽性：ε 定死后这个数基本是固定的
+        "error_from_overflow_only": bool(wrong == overflow),
+        "overflow_ratio": overflow / x.size,
+        "recovery_error_ratio": wrong / x.size,
+        "recovery_psnr": psnr(xr, x),     # 目标：越高越好，∞ 表示逐位无损
+        "protected_psnr": psnr(xp, x),    # 隐蔽性：ε 定死后这个数基本是固定的
     }
 
 

@@ -12,6 +12,9 @@
 1. **逐图扰动比通用扰动强吗？** → A vs B
 2. **这种「强」是来自逐图适配，还是仅仅来自扰动的多样性？** → **A vs C（关键）**
 3. **端到端能恢复到什么程度？** → 恢复 PSNR、溢出率
+
+默认打 8 个目标模型（3 CNN + 5 ViT），首次运行要从 HuggingFace 下权重，之后走缓存。
+`--seed` 同时决定抽哪 N 张图和 C 组的错配方式 —— **不改它，两次评估的数就一模一样。**
 """
 
 import argparse
@@ -26,15 +29,25 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 from anchor import AnchorScheme  # noqa: E402
 from anchor_data import create_dataloader  # noqa: E402
 from anchor_generator import AnchorGenerator  # noqa: E402
-from evaluation import (attack_metrics, build_label_map, collect,  # noqa: E402
+from dsva_utils import set_seed  # noqa: E402
+from evaluation import (PAIRING_LABELS, REVERSIBILITY_LABELS,  # noqa: E402
+                        attack_metrics, build_label_map, collect,
                         load_target, pairings, reversibility)
 
+# 全部写死 timm 的权重 tag。不写 tag 的话 timm 会挑「当前默认」，而默认值是会随
+# timm 版本变的 —— 换个版本重跑，数字对不上却查不出原因。这里的 tag 就是 timm
+# 1.0.27 的默认值，所以与 2026-08-06 那批实验结果一致。
 DEFAULT_TARGETS = [
-    "resnet50",                      # CNN
-    "vgg16",                         # CNN
-    "densenet121",                   # CNN
-    "vit_base_patch16_224",          # ViT（与代理同架构，属于最容易的情况）
-    "swin_tiny_patch4_window7_224",  # ViT（异构）
+    # --- CNN（好打，平均 ASR 52.86%）---
+    "resnet50.a1_in1k",
+    "vgg16.tv_in1k",
+    "densenet121.ra_in1k",
+    # --- ViT（难打，平均 ASR 14.37%，这是当前已确诊的短板）---
+    "vit_base_patch16_224.augreg_in1k",            # 只用 1k 训练
+    "vit_base_patch16_224.augreg2_in21k_ft_in1k",  # 21k 预训练 + 1k 微调
+    "deit_base_patch16_224.fb_in1k",
+    "deit3_base_patch16_224.fb_in1k",              # 目前最难打的一个
+    "swin_tiny_patch4_window7_224.ms_in1k",        # 层次化，与代理架构差最远
 ]
 
 
@@ -48,7 +61,9 @@ def parse_args():
     p.add_argument("--targets", nargs="+", default=DEFAULT_TARGETS)
     p.add_argument("--batch-size", type=int, default=64)
     p.add_argument("--num-workers", type=int, default=8)
-    p.add_argument("--seed", type=int, default=0, help="C 组错配用的随机种子")
+    p.add_argument("--seed", type=int, default=0,
+                   help="随机种子。同时决定抽哪 N 张图和 C 组怎么错配 —— "
+                        "两次评估想拿到一模一样的数就别动它")
     p.add_argument("--device", type=str, default="cuda")
     # 以下默认从 env.json 读，一般不要手动指定
     p.add_argument("--key", type=str, default=None)
@@ -71,26 +86,40 @@ def resolve_scheme_args(args):
     out = {}
     for k, default in (("key", "42" * 32), ("patch", 16), ("size", 224), ("eps", 10)):
         out[k] = getattr(args, k) if getattr(args, k) is not None else cfg.get(k, default)
+    # 这两个没有命令行开关：必须与训练时一致，否则同一个 checkpoint 会吐出完全
+    # 不同的 δ。老的 env.json 里没有这两个键，取的默认值正好是当时的行为。
+    out["tanh_temp"] = cfg.get("tanh_temp", 1.0)
+    out["gen_input"] = cfg.get("gen_input", "seed")
     return out
 
 
 def main():
     args = parse_args()
     cfg = resolve_scheme_args(args)
+    set_seed(args.seed)       # 抽图顺序要可重现，否则两次评估差约 0.5 个点
     device = torch.device(args.device if torch.cuda.is_available() else "cpu")
 
     scheme = AnchorScheme(key=bytes.fromhex(cfg["key"]), size=cfg["size"], patch=cfg["patch"])
-    generator = AnchorGenerator(eps=cfg["eps"] / 255.0, patch=cfg["patch"]).to(device)
+    generator = AnchorGenerator(eps=cfg["eps"] / 255.0, patch=cfg["patch"],
+                                tanh_temp=cfg["tanh_temp"],
+                                input_mode=cfg["gen_input"]).to(device)
     ckpt = torch.load(args.checkpoint, map_location=device)
     generator.load_state_dict(ckpt["generator"])
     generator.eval()          # 必须 —— Dropout 和 BatchNorm 都要切走
 
     print(f"\ncheckpoint : {args.checkpoint}（step {ckpt.get('step', '?')}）")
     print(f"锚点       : m = {scheme.m}，种子 {scheme.grid}×{scheme.grid}，ε = {cfg['eps']}/255")
+    if cfg["tanh_temp"] != 1.0:
+        print(f"tanh 温度  : τ = {cfg['tanh_temp']}（从 env.json 读回）")
+    if cfg["gen_input"] == "image":
+        print("⚠️ 诊断模式  : 生成器吃干净图（等价 dSVA）。**下面的可逆性数字没有意义** ——"
+              "\n             这个配置本来就不可逆，只看攻击强度那几张表。")
+    print(f"随机种子   : {args.seed}（决定抽哪 {args.num_images} 张图 + C 组的错配方式）")
 
+    # seed 一定要传：不传的话每次抽到的是不同的 N 张图，数字不可重现
     loader = create_dataloader(root=args.data, size=cfg["size"], shuffle=True,
                                batch_size=args.batch_size, num_workers=args.num_workers,
-                               drop_last=False)
+                               drop_last=False, seed=args.seed)
     imgs, deltas, labels = collect(generator, scheme, loader, device, args.num_images)
     del generator
 
@@ -108,13 +137,16 @@ def main():
     print("\n" + "=" * 66)
     print("端到端可逆性（uint8 整数通路，含量化与截断）")
     print("=" * 66)
-    for k, v in reversibility(imgs, deltas, scheme).items():
+    rev = reversibility(imgs, deltas, scheme)
+    for k, v in rev.items():
+        label = REVERSIBILITY_LABELS.get(k, k)
         if isinstance(v, bool):
-            print(f"  {'✅' if v else '❌'} {k}")
-        elif "占比" in k:
-            print(f"     {k:22s} {v * 100:.3f}%")
+            print(f"  {'✅' if v else '❌'} {label}")
+        elif k.endswith("_ratio"):
+            print(f"     {label:22s} {v * 100:.3f}%")
         else:
-            print(f"     {k:22s} {v:.2f} dB" if v != float("inf") else f"     {k:22s} ∞")
+            print(f"     {label:22s} {v:.2f} dB" if v != float("inf")
+                  else f"     {label:22s} ∞（逐位无损）")
 
     # ---------- A/B/C ----------
     variants = pairings(deltas, seed=args.seed)
@@ -136,25 +168,30 @@ def main():
 
     keys = list(variants)
 
+    legend = "  ".join(f"{k} = {PAIRING_LABELS[k]}" for k in keys)
+    name_w = max(30, max(len(n) for n in results) + 2)   # 带 tag 的模型名很长
+    rule_w = name_w + 9 * (len(keys) + 1) + 12
+
     def table(metric: str, title: str, note: str) -> list[float]:
-        print("\n" + "=" * 74)
+        print("\n" + "=" * rule_w)
         print(f"{title}（{len(imgs)} 张图，越高越强）")
         print(f"  {note}")
-        print("=" * 74)
-        print(f"  {'目标模型':<30}{'干净acc':>9}" + "".join(f"{k.split()[0]:>9}" for k in keys)
+        print(f"  {legend}")
+        print("=" * rule_w)
+        print(f"  {'目标模型':<{name_w}}{'干净acc':>9}" + "".join(f"{k:>9}" for k in keys)
               + f"{'A−C':>10}")
-        print("-" * 74)
+        print("-" * rule_w)
         for n, r in results.items():
             v = [r[k][metric] for k in keys]
             ca = r[keys[0]].get("clean_acc")
-            print(f"  {n:<30}{f'{ca*100:.2f}%' if ca is not None else '—':>9}"
+            print(f"  {n:<{name_w}}{f'{ca*100:.2f}%' if ca is not None else '—':>9}"
                   + "".join(f"{x * 100:8.2f}%" for x in v)
                   + f"{(v[0] - v[2]) * 100:+9.2f}%")
         mean = [sum(r[k][metric] for r in results.values()) / len(results) for k in keys]
         ca = [r[keys[0]].get("clean_acc") for r in results.values()]
         cam = sum(ca) / len(ca) if all(c is not None for c in ca) else None
-        print("-" * 74)
-        print(f"  {'平均':<30}{f'{cam*100:.2f}%' if cam is not None else '—':>9}"
+        print("-" * rule_w)
+        print(f"  {'平均':<{name_w}}{f'{cam*100:.2f}%' if cam is not None else '—':>9}"
               + "".join(f"{x * 100:8.2f}%" for x in mean)
               + f"{(mean[0] - mean[2]) * 100:+9.2f}%")
         return mean
@@ -169,10 +206,15 @@ def main():
                       "dSVA 的口径，不需要标签。跟 dSVA 的数字对比要用这个")
 
     out = args.checkpoint.parent / "eval.json"
+    # PSNR 可能是 inf。json.dumps 会写成 `Infinity`，Python 自己读得回来但不是合法
+    # JSON，别的工具会挂。逐位无损与否看 recovery_error_ratio == 0 就够了。
+    rev_json = {k: (None if v == float("inf") else v) for k, v in rev.items()}
     # 必须显式 UTF-8：中文 Windows 的默认编码是 GBK，写出来的文件换台机器读不了
     out.write_text(json.dumps(
-        {"checkpoint": str(args.checkpoint), "num_images": len(imgs),
-         "metrics": results}, indent=2, ensure_ascii=False), encoding="utf-8")
+        {"checkpoint": str(args.checkpoint), "step": ckpt.get("step"),
+         "num_images": len(imgs), "seed": args.seed, "targets": list(results),
+         "anchor": cfg, "reversibility": rev_json, "metrics": results},
+        indent=2, ensure_ascii=False), encoding="utf-8")
     print(f"\n结果已写入 {out}")
 
     gap = mean_fool[0] - mean_fool[2]
