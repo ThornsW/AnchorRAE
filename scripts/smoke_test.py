@@ -224,6 +224,67 @@ def main() -> int:
     check("非法 input_mode 会报错",
           _raises(lambda: AnchorGenerator(eps=EPS, patch=16, input_mode="noise")))
 
+    print("\n[7c] 种子放大方式（网格伪影的消融开关）")
+    # patch=4 才是最优配置，也是频谱诊断里伪影最强的那档，所以这里用 4 而不是 16
+    P = 4
+    sch4 = AnchorScheme(key=bytes.fromhex("42" * 32), size=224, patch=P)
+    idx4, mask4 = sch4.torch_indices(), sch4.torch_mask()
+    z4 = sch4.seed(x, index=idx4)
+    g_near = AnchorGenerator(eps=EPS, patch=P).eval()
+    g_bili = AnchorGenerator(eps=EPS, patch=P, upsample="bilinear").eval()
+    check("默认 nearest —— 老 checkpoint 和已有实验逐位不受影响",
+          g_near.upsample == "nearest")
+    check("upsample 不进 state_dict，老 checkpoint 直接能加载",
+          set(g_bili.state_dict()) == set(g_near.state_dict()))
+    g_bili.load_state_dict(g_near.state_dict())      # 同一套权重，只差放大方式
+    with torch.no_grad():
+        d_near, d_bili = g_near(z4) * mask4, g_bili(z4) * mask4
+    check("bilinear 确实改变了 δ（开关真的接上了）", not torch.equal(d_near, d_bili))
+    check("bilinear 的 δ 仍不越 ε 界", bool((d_bili.abs() <= EPS + 1e-6).all()),
+          f"max |δ| = {d_bili.abs().max():.5f}")
+    ys4, xs4 = sch4.coords[:, 0], sch4.coords[:, 1]
+    check("锚点掩码照样生效", bool((d_bili[:, :, ys4, xs4] == 0).all()))
+
+    # 可逆性的根基：δ 只能依赖锚点像素。改一个非锚点像素，δ 必须纹丝不动 ——
+    # 否则恢复端算不出同一个 δ。换放大方式绝不能破坏这条。
+    anchors4 = {(int(a), int(b)) for a, b in sch4.coords}
+    qy, qx = next((i, j) for i in range(224) for j in range(224)
+                  if (i, j) not in anchors4)
+    x4 = x.clone()
+    x4[0, :, qy, qx] = 1.0 - x4[0, :, qy, qx]
+    with torch.no_grad():
+        d_bili2 = g_bili(sch4.seed(x4, index=idx4)) * mask4
+    check("bilinear 下改非锚点像素 δ 不变（可逆性未被破坏）",
+          torch.equal(d_bili, d_bili2))
+
+    # 这个开关存在的**唯一目的**：削掉周期 = patch 的网格伪影。在这里就量一次，
+    # 免得花 40 分钟训练完才发现改动根本没起作用。
+    #
+    # ⚠️ 这里的生成器**没训练过**，随机权重传不动块边界，所以降幅只有零点几个
+    # 百分点，看着很不起眼。别据此判断改动无效 —— 用训练好的 m=3136 权重实测是
+    # 10.39% → 2.25%（峰高 5.87x → 1.98x），已经贴近掩码造成的地板 1.4%。
+    # 本项断言只验证方向，不验证幅度。
+    def grid_spike(d, patch):
+        """δ 在 r = 224/patch 处超出局部基线的能量占比。"""
+        import numpy as np
+        a = d.detach().numpy().astype(np.float64)
+        f = np.fft.fftshift(np.fft.fft2(a, axes=(-2, -1)), axes=(-2, -1))
+        p = (f.real ** 2 + f.imag ** 2).sum(axis=(0, 1))
+        c = a.shape[-1] // 2
+        yy, xx = np.mgrid[0:a.shape[-2], 0:a.shape[-1]]
+        rb = np.rint(np.sqrt((yy - c) ** 2 + (xx - c) ** 2)).astype(np.int64)
+        spec = np.bincount(rb.ravel(), weights=p.ravel())
+        r0 = a.shape[-1] // patch
+        lo, hi = r0 - 6, r0 + 6
+        base = np.linspace(np.median(spec[lo - 4:lo]), np.median(spec[hi:hi + 4]), hi - lo)
+        return float(np.clip(spec[lo:hi] - base, 0, None).sum() / spec.sum())
+
+    s_near, s_bili = grid_spike(d_near, P), grid_spike(d_bili, P)
+    check(f"bilinear 削掉了 r={224 // P} 的网格伪影", s_bili < s_near,
+          f"尖峰能量 {s_near * 100:.2f}% → {s_bili * 100:.2f}%")
+    check("非法 upsample 会报错",
+          _raises(lambda: AnchorGenerator(eps=EPS, patch=P, upsample="lanczos")))
+
     print("\n[8] 评估结果可重现")
     check("抽图顺序只由 seed 决定", *dataloader_is_seeded())
 

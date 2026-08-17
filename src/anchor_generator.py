@@ -40,17 +40,50 @@ class AnchorGenerator(Generator):
             `"image"` 存在的唯一理由是当参照系：它与 `"seed"` 的差距，就是
             「为了可逆而牺牲的攻击强度」。恢复端拿不到干净图，所以这个模式
             产出的扰动**减不回去**，绝不能用于实际保护。
+        upsample: 种子放大到全分辨率的方式。**默认 `"nearest"` 与原来逐位等价。**
+            `input_mode="image"` 时不需要放大，本参数无效。
+
+            - `"nearest"`（默认）：每个种子像素复制成 patch×patch 一块 → 马赛克，
+              块与块之间是硬边界
+            - `"bilinear"` / `"bicubic"`：插值，块边界被抹平
+
+            **动机（`scripts/probe_spectrum.py` 的实测结果）**：最近邻放大的硬边界
+            会被生成器学进 δ，在频谱上留下一个周期恰好等于 patch 的尖峰。四个 patch
+            取值全部命中这个预测，天花板配置（吃干净图、不需要放大）几乎没有该尖峰，
+            所以确认是放大方式造成的，不是掩码。
+
+            m=3136 时这个尖峰占 δ 总能量约 10%，而且 δ 中「每张图都相同」的那部分
+            有 **65% 就是它** —— 而通用扰动的实测攻击力接近零（B 组 1~2%）。也就是
+            说约十分之一的扰动预算花在一个已知打不动模型的成分上。
+
+            ⚠️ **但这只是相关性，不是因果**：表现最好的 m=3136 恰恰尖峰最强，被 m
+            本身混淆了。换成 `"bilinear"` 重训一次、比 `scripts/evaluate.py` 的
+            结果，是唯一能分清因果的办法。ASR 涨=有害，不变=无害，跌=反而有用。
+
+            **不影响可逆性**：无论哪种放大方式，锚点位置的 δ 都被掩码清零，种子
+            仍然从受保护图上原样读回。但**参数必须存进 env.json 并在评估时读回**，
+            否则重建出的 δ 与保护时不一致，图就解不开了。
     """
 
+    # 与 F.interpolate 的 align_corners 约定对齐：非最近邻时按「像素是面积」处理，
+    # 种子像素落在自己那个 patch 的中心。align_corners=True 会把边角像素钉死在
+    # 图像角上，导致缩放比例不是整数倍，与锚点的分块几何对不上。
+    _NEEDS_ALIGN = ("bilinear", "bicubic")
+    UPSAMPLE_MODES = ("nearest", "bilinear", "bicubic")
+
     def __init__(self, eps: float, patch: int = 16, tanh_temp: float = 1.0,
-                 input_mode: str = "seed") -> None:
+                 input_mode: str = "seed", upsample: str = "nearest") -> None:
         super().__init__(inception=False)
         if input_mode not in ("seed", "image"):
             raise ValueError(f"input_mode 只能是 seed 或 image，收到 {input_mode!r}")
+        if upsample not in self.UPSAMPLE_MODES:
+            raise ValueError(f"upsample 只能是 {'/'.join(self.UPSAMPLE_MODES)}，"
+                             f"收到 {upsample!r}")
         self.eps = eps
         self.patch = patch
         self.tanh_temp = tanh_temp
         self.input_mode = input_mode
+        self.upsample = upsample
 
     def forward(self, seed: torch.Tensor) -> torch.Tensor:
         """
@@ -62,8 +95,12 @@ class AnchorGenerator(Generator):
             扰动 δ，形状 (B, 3, H, W)，取值在 [-eps, eps]。
         """
         if self.input_mode == "seed":
-            # 每个锚点像素填满自己那个 patch×patch 的块 → 稠密的马赛克缩略图
-            x = F.interpolate(seed, scale_factor=self.patch, mode="nearest")
+            # nearest：每个锚点像素填满自己那个 patch×patch 的块 → 马赛克，有硬边界
+            # bilinear/bicubic：插值，块边界被抹平（见 upsample 参数的说明）
+            kw = ({"align_corners": False}
+                  if self.upsample in self._NEEDS_ALIGN else {})
+            x = F.interpolate(seed, scale_factor=self.patch,
+                              mode=self.upsample, **kw)
         else:
             x = seed          # 干净图已经是全分辨率，不需要上采样
 

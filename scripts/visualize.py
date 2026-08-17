@@ -92,7 +92,8 @@ def main():
 
     generator = AnchorGenerator(eps=eps / 255.0, patch=patch,
                                 tanh_temp=cfg.get("tanh_temp", 1.0),
-                                input_mode=gen_input).to(device)
+                                input_mode=gen_input,
+                                upsample=cfg.get("upsample", "nearest")).to(device)
     generator.load_state_dict(torch.load(args.checkpoint, map_location=device)["generator"])
     generator.eval()          # 必须 —— Dropout 会让同一个种子吐出不同的 δ
 

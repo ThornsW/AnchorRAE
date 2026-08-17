@@ -63,6 +63,7 @@ def resolve(args):
         "eps": cfg.get("eps", 10),
         "tanh_temp": cfg.get("tanh_temp", 1.0),
         "gen_input": cfg.get("gen_input", "seed"),
+        "upsample": cfg.get("upsample", "nearest"),
     }
 
 
@@ -75,13 +76,15 @@ def main():
     scheme = AnchorScheme(key=bytes.fromhex(cfg["key"]), size=cfg["size"], patch=cfg["patch"])
     generator = AnchorGenerator(eps=cfg["eps"] / 255.0, patch=cfg["patch"],
                                 tanh_temp=cfg["tanh_temp"],
-                                input_mode=cfg["gen_input"]).to(device)
+                                input_mode=cfg["gen_input"],
+                                upsample=cfg["upsample"]).to(device)
     ckpt = torch.load(args.checkpoint, map_location=device)
     generator.load_state_dict(ckpt["generator"])
     generator.eval()
 
     print(f"\ncheckpoint : {args.checkpoint}（step {ckpt.get('step', '?')}）")
     print(f"锚点       : m = {scheme.m}，ε = {cfg['eps']}/255"
+          + (f"，放大 {cfg['upsample']}" if cfg["upsample"] != "nearest" else "")
           + ("　⚠️ 诊断模式（生成器吃干净图）" if cfg["gen_input"] == "image" else ""))
     print(f"随机种子   : {args.seed}")
 

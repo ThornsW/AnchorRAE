@@ -90,6 +90,7 @@ def resolve_scheme_args(args):
     # 不同的 δ。老的 env.json 里没有这两个键，取的默认值正好是当时的行为。
     out["tanh_temp"] = cfg.get("tanh_temp", 1.0)
     out["gen_input"] = cfg.get("gen_input", "seed")
+    out["upsample"] = cfg.get("upsample", "nearest")
     return out
 
 
@@ -102,7 +103,8 @@ def main():
     scheme = AnchorScheme(key=bytes.fromhex(cfg["key"]), size=cfg["size"], patch=cfg["patch"])
     generator = AnchorGenerator(eps=cfg["eps"] / 255.0, patch=cfg["patch"],
                                 tanh_temp=cfg["tanh_temp"],
-                                input_mode=cfg["gen_input"]).to(device)
+                                input_mode=cfg["gen_input"],
+                                upsample=cfg["upsample"]).to(device)
     ckpt = torch.load(args.checkpoint, map_location=device)
     generator.load_state_dict(ckpt["generator"])
     generator.eval()          # 必须 —— Dropout 和 BatchNorm 都要切走
@@ -111,6 +113,8 @@ def main():
     print(f"锚点       : m = {scheme.m}，种子 {scheme.grid}×{scheme.grid}，ε = {cfg['eps']}/255")
     if cfg["tanh_temp"] != 1.0:
         print(f"tanh 温度  : τ = {cfg['tanh_temp']}（从 env.json 读回）")
+    if cfg["upsample"] != "nearest":
+        print(f"种子放大   : {cfg['upsample']}（从 env.json 读回）")
     if cfg["gen_input"] == "image":
         print("⚠️ 诊断模式  : 生成器吃干净图（等价 dSVA）。**下面的可逆性数字没有意义** ——"
               "\n             这个配置本来就不可逆，只看攻击强度那几张表。")

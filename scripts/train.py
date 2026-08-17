@@ -53,6 +53,13 @@ def parse_args():
                    help="生成器吃什么。seed = 本方案（可逆）；"
                         "image = 吃干净图，等价 dSVA。"
                         "⚠️ image 不可逆，只用来量『为可逆付出的代价』，不能拿去保护数据")
+    p.add_argument("--upsample", choices=["nearest", "bilinear", "bicubic"],
+                   default="nearest",
+                   help="种子放大到全分辨率的方式，默认 nearest 与既有实验一致。"
+                        "nearest 的硬块边界会在 δ 里留下周期 = patch 的网格伪影"
+                        # argparse 会对 help 串做 % 展开，字面百分号必须写成 %%
+                        "（实测占总能量约 10%%，且其中大部分是攻击力≈0 的通用成分）；"
+                        "bilinear 抹平边界。孰优只能看 evaluate.py，别看训练损失")
 
     # 代理模型（dSVA 的默认配置）
     p.add_argument("--model", nargs="+", default=["dino_vitb16"],
@@ -108,8 +115,9 @@ def main():
     temp_tag = "" if args.tanh_temp == 1.0 else f"_t{args.tanh_temp:g}"
     in_tag = "" if args.gen_input == "seed" else f"_{args.gen_input}in"
     loss_tag = "" if args.loss == "cosine" else f"_{args.loss}"
+    up_tag = "" if args.upsample == "nearest" else f"_{args.upsample}"
     run_id = (f"anchor_{tag}_m{(args.size // args.patch) ** 2}"
-              f"_eps{args.eps}{temp_tag}{in_tag}{loss_tag}"
+              f"_eps{args.eps}{temp_tag}{in_tag}{loss_tag}{up_tag}"
               f"_bs{args.batch_size}_{get_timestamp()}")
     run_dir = setup_run(args.seed, args.save_dir, run_id, args=vars(args))
 
@@ -123,7 +131,8 @@ def main():
     scheme = AnchorScheme(key=bytes.fromhex(args.key), size=args.size, patch=args.patch)
     generator = AnchorGenerator(eps=args.eps / 255.0, patch=args.patch,
                                 tanh_temp=args.tanh_temp,
-                                input_mode=args.gen_input).to(device)
+                                input_mode=args.gen_input,
+                                upsample=args.upsample).to(device)
 
     # 每个代理模型一条损失。双路时 AnchorTrainer 会分别反向，显存只占一份 ViT
     criteria = []
@@ -146,6 +155,9 @@ def main():
           f"种子 {scheme.grid}×{scheme.grid}")
     if args.tanh_temp != 1.0:
         print(f"tanh 温度: τ = {args.tanh_temp}（评估时会从 env.json 自动读回，别手动传）")
+    if args.upsample != "nearest":
+        print(f"种子放大 : {args.upsample}（评估时会从 env.json 自动读回，别手动传）"
+              f"\n           判据只能是 evaluate.py 的 ASR —— 训练损失与迁移能力负相关")
     if args.gen_input == "image":
         print("⚠️ 诊断模式 : 生成器吃干净图（等价 dSVA）。**这个配置不可逆** —— "
               "恢复端拿不到干净图，产出的扰动减不回去。只用来当参照系。")
