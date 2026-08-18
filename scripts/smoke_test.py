@@ -18,6 +18,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 from anchor import AnchorScheme, protect, quantize, recover  # noqa: E402
 from anchor_generator import AnchorGenerator  # noqa: E402
 from anchor_trainer import AnchorTrainer  # noqa: E402
+from diverse_input import InputDiversity  # noqa: E402
 from metrics import delta_stats, overflow_rate, recovery_psnr_bound  # noqa: E402
 
 EPS_INT = 10
@@ -284,6 +285,60 @@ def main() -> int:
           f"尖峰能量 {s_near * 100:.2f}% → {s_bili * 100:.2f}%")
     check("非法 upsample 会报错",
           _raises(lambda: AnchorGenerator(eps=EPS, patch=P, upsample="lanczos")))
+
+    print("\n[7d] 输入多样性 DI（只作用于损失路径）")
+    import torch.nn.functional as F
+    di_none, di_rs, di_sh = (InputDiversity("none"), InputDiversity("resize", prob=1.0),
+                             InputDiversity("shift", prob=1.0, max_shift=16))
+    check("默认 none —— 老 run 和在跑的实验都不受影响", not di_none.enabled)
+    check("none 是彻底的空操作（同一个对象，连拷贝都不做）",
+          di_none.apply(x, di_none.sample(224)) is x)
+    check("非法 mode 会报错", _raises(lambda: InputDiversity("blur")))
+
+    # 这一项是 DI 存在的前提：它绝不能改变 δ，否则可逆性就毁了
+    def mk(div):
+        g = AnchorGenerator(eps=EPS, patch=16)
+        g.load_state_dict(gen.state_dict())
+        g.eval()
+        return AnchorTrainer(g, scheme, DummyLoss(), nn.Identity(),
+                             torch.optim.SGD(g.parameters(), lr=0),
+                             torch.device("cpu"), diversity=div)
+    t0, t1 = mk(None), mk(di_rs)
+    with torch.no_grad():
+        a0, d_0 = t0.make_adv(x)
+        a1, d_1 = t1.make_adv(x)
+    check("开 DI 后 δ 逐位不变（可逆性的根基）", torch.equal(d_0, d_1))
+    check("开 DI 后受保护图逐位不变", torch.equal(a0, a1))
+    check("开 DI 后 eval_probe 也不施加变换（日志数可横向比）",
+          torch.equal(t1.eval_probe(x)[1], t0.eval_probe(x)[1]))
+
+    # 但梯度必须不同 —— 否则开关根本没接上
+    for t in (t0, t1):
+        t.generator.train()
+        t.optimizer.zero_grad(set_to_none=True)
+        t.step(x)
+    g0 = torch.cat([p.grad.flatten() for p in t0.generator.parameters() if p.grad is not None])
+    g1 = torch.cat([p.grad.flatten() for p in t1.generator.parameters() if p.grad is not None])
+    check("开 DI 后生成器收到的梯度确实变了（开关接上了）", not torch.allclose(g0, g1))
+    check("梯度仍然非零、有限", bool(g1.abs().sum() > 0 and torch.isfinite(g1).all()))
+
+    # 两个变体对高频的处理是相反的 —— 这正是同时跑它们的理由
+    def hi_frac(t):
+        f = torch.fft.fftshift(torch.fft.fft2(t.double()), dim=(-2, -1))
+        pw = (f.real ** 2 + f.imag ** 2).sum(dim=(0, 1))
+        c = pw.shape[-1] // 2
+        yy, xx = torch.meshgrid(torch.arange(pw.shape[0]), torch.arange(pw.shape[1]),
+                                indexing="ij")
+        r = ((yy - c) ** 2 + (xx - c) ** 2).sqrt()
+        return float(pw[r > 28].sum() / pw.sum())
+    noise = torch.randn(1, 3, 224, 224) * 0.04
+    h0 = hi_frac(noise)
+    h_rs = hi_frac(di_rs.apply(noise, di_rs.sample(224)))
+    h_sh = hi_frac(di_sh.apply(noise, di_sh.sample(224)))
+    check("resize 会削掉高频（这是它的已知风险）", h_rs < h0 - 0.01,
+          f"高频占比 {h0:.3f} → {h_rs:.3f}")
+    check("shift 基本保住频谱（所以两个变体要一起跑）", abs(h_sh - h0) < 0.02,
+          f"高频占比 {h0:.3f} → {h_sh:.3f}")
 
     print("\n[8] 评估结果可重现")
     check("抽图顺序只由 seed 决定", *dataloader_is_seeded())

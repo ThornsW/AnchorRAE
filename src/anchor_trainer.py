@@ -40,6 +40,13 @@ class AnchorTrainer:
         normalize: 送进代理模型前的归一化。
         optimizer: 优化器。
         device: 设备。
+        diversity: 可选的 `InputDiversity`，训练时给损失路径加随机变换（DI）。
+
+            **只作用于损失，不参与扰动的生成与使用** —— δ、受保护图、恢复流程
+            全都看不到这个变换，所以可逆性完全不受影响，评估脚本也不需要读它。
+            见 `src/diverse_input.py` 的模块文档。
+
+            `None` 或 `mode="none"` 时是彻底的空操作，与改动前逐位等价。
     """
 
     def __init__(
@@ -50,6 +57,7 @@ class AnchorTrainer:
         normalize: Callable[[torch.Tensor], torch.Tensor],
         optimizer: torch.optim.Optimizer,
         device: torch.device,
+        diversity=None,
     ) -> None:
         self.generator = generator
         self.scheme = scheme
@@ -59,6 +67,7 @@ class AnchorTrainer:
         self.normalize = normalize
         self.optimizer = optimizer
         self.device = device
+        self.diversity = diversity if (diversity and diversity.enabled) else None
 
         # 坐标和掩码搬到设备上，只做一次
         self.index = scheme.torch_indices(device)
@@ -98,9 +107,15 @@ class AnchorTrainer:
         probe = adv.detach().requires_grad_(True)     # 切断点
         img_n = self.normalize(img)
 
+        # DI：每步抽一次变换参数，**干净图和对抗图共用同一份**。两边不一致的话
+        # 特征在空间上就对不齐（SVALoss 还要用干净图的 CLS 注意力加权），损失变噪声。
+        # 两路损失也共用同一个视角，保持可比。
+        di = self.diversity.sample(img_n.shape[-1]) if self.diversity else None
+        view = (lambda t: self.diversity.apply(t, di)) if di else (lambda t: t)
+
         values = []
         for w, crit in self.criteria:
-            loss = crit(img_n, self.normalize(probe))
+            loss = crit(view(img_n), view(self.normalize(probe)))
             (w * loss).backward()                     # 只穿这一路的 ViT，然后释放
             values.append(loss.item())
 
@@ -120,6 +135,10 @@ class AnchorTrainer:
 
         顺带：eval 损失与训练损失的差就是「训练/部署不一致」的大小。差得多说明
         BatchNorm 统计量没收敛，或者该考虑换 InstanceNorm。
+
+        **这里不施加 DI 变换**（`forward` 走的是原始视角）。理由：这个数要在
+        step 之间、run 之间横向比，掺进随机变换就没法比了。开了 DI 之后训练损失
+        会系统性地高于这个数 —— 那是变换带来的，不是不一致带来的。
         """
         was_training = self.generator.training
         self.generator.eval()
