@@ -101,13 +101,15 @@ def load_env(ckpt_path: Path) -> dict:
         return json.load(f)
 
 
-def build_generator(ckpt_path: Path, env: dict, device):
+def build_generator(ckpt_path: Path, env: dict, device, scheme):
     gen = AnchorGenerator(
         eps=env["eps"] / 255.0,
         patch=env["patch"],
         tanh_temp=env.get("tanh_temp", 1.0),
         input_mode=env.get("gen_input", "seed"),
         upsample=env.get("upsample", "nearest"),
+        coord=env.get("coord", "none"), coord_source=scheme,
+        global_branch=env.get("global_branch", False),
     ).to(device)
     ckpt = torch.load(ckpt_path, map_location=device)
     gen.load_state_dict(ckpt["generator"])
@@ -262,16 +264,19 @@ def main() -> None:
     for ck in args.checkpoint:
         ck_path = Path(ck)
         env = load_env(ck_path)
-        gen, step = build_generator(ck_path, env, device)
+        # scheme 必须先建 —— coord 通道由它派生
         scheme = AnchorScheme(key=bytes.fromhex(env["key"]),
                               size=env["size"], patch=env["patch"])
+        gen, step = build_generator(ck_path, env, device, scheme)
         index = scheme.torch_indices(device)
         mask_t = scheme.torch_mask(device)
         mode = env.get("gen_input", "seed")
         name = ck_path.parent.name
         print(f"\n=== {name}\n    输入={mode}  patch={env['patch']}  m={scheme.m}"
               f"  eps={env['eps']}  tau={env.get('tanh_temp', 1.0)}"
-              f"  放大={env.get('upsample', 'nearest')}  step={step}")
+              f"  放大={env.get('upsample', 'nearest')}"
+              f"  coord={env.get('coord', 'none')}"
+              f"  gb={env.get('global_branch', False)}  step={step}")
 
         def deltas(x):
             """一批图 → (原始输出, 掩码后, 部署版)，都是 [0,1] 尺度的 numpy。"""

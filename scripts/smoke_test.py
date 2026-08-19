@@ -45,6 +45,14 @@ class DummyLoss2(nn.Module):
         return -(a - b).pow(2).mean()
 
 
+def _grad_flows(gen, z, mask) -> bool:
+    """跑一次前反向，确认梯度能到达全局分支的参数。"""
+    gen.train()
+    (gen(z) * mask).abs().mean().backward()
+    gs = [q.grad for q in gen.global_branch.parameters() if q.grad is not None]
+    return bool(gs) and any(float(g.abs().sum()) > 0 for g in gs)
+
+
 def _raises(fn) -> bool:
     try:
         fn()
@@ -285,6 +293,71 @@ def main() -> int:
           f"尖峰能量 {s_near * 100:.2f}% → {s_bili * 100:.2f}%")
     check("非法 upsample 会报错",
           _raises(lambda: AnchorGenerator(eps=EPS, patch=P, upsample="lanczos")))
+
+    print("\n[7c2] 坐标条件通道（CoordConv）")
+    sc4 = AnchorScheme(key=bytes.fromhex("42" * 32), size=224, patch=P)
+    z4b = sc4.seed(x, index=sc4.torch_indices())
+    g_c0 = AnchorGenerator(eps=EPS, patch=P).eval()
+    g_co = AnchorGenerator(eps=EPS, patch=P, coord="offset", coord_source=sc4).eval()
+    g_cf = AnchorGenerator(eps=EPS, patch=P, coord="full", coord_source=sc4).eval()
+    check("默认 coord=none —— 老 checkpoint 和已有实验不受影响", g_c0.coord == "none")
+    check("坐标通道由密钥派生，同密钥逐位相同",
+          torch.equal(sc4.coord_channels("offset")[0],
+                      AnchorScheme(key=bytes.fromhex("42" * 32), size=224,
+                                   patch=P).coord_channels("offset")[0]))
+    check("不同密钥给出不同偏移图（确实来自密钥）",
+          not torch.equal(sc4.coord_channels("offset")[0],
+                          AnchorScheme(key=bytes.fromhex("ab" * 32), size=224,
+                                       patch=P).coord_channels("offset")[0]))
+    check("坐标不进 state_dict（persistent=False，无冗余）",
+          "coord_offset" not in g_co.state_dict())
+    check("offset 首层吃 5 通道", g_co.block1[1].in_channels == 5,
+          f"{g_co.block1[1].in_channels}")
+    check("full 首层吃 7 通道", g_cf.block1[1].in_channels == 7,
+          f"{g_cf.block1[1].in_channels}")
+    with torch.no_grad():
+        d_c0, d_co = g_c0(z4b) * mask4, g_co(z4b) * mask4
+    check("coord 确实改变了 δ（开关接上了）", not torch.equal(d_c0, d_co))
+    check("δ 仍不越 ε 界", bool((d_co.abs() <= EPS + 1e-6).all()),
+          f"max |δ| = {d_co.abs().max():.5f}")
+    # 可逆性的根基：δ 只能依赖种子。坐标是常量，不该引入对非锚点像素的依赖
+    with torch.no_grad():
+        d_co2 = g_co(sc4.seed(x4, index=sc4.torch_indices())) * mask4
+    check("coord 下改非锚点像素 δ 不变（可逆性未被破坏）", torch.equal(d_co, d_co2))
+    check("coord 与 image 输入不兼容时报错",
+          _raises(lambda: AnchorGenerator(eps=EPS, patch=P, coord="offset",
+                                          coord_source=sc4, input_mode="image")))
+    check("忘传 coord_source 会报错",
+          _raises(lambda: AnchorGenerator(eps=EPS, patch=P, coord="offset")))
+    check("非法 coord 会报错",
+          _raises(lambda: AnchorGenerator(eps=EPS, patch=P, coord="polar",
+                                          coord_source=sc4)))
+
+    print("\n[7c3] 瓶颈全局分支")
+    g_gb = AnchorGenerator(eps=EPS, patch=P, global_branch=True).eval()
+    n_base = sum(q.numel() for q in g_c0.parameters())
+    n_gb = sum(q.numel() for q in g_gb.parameters())
+    check("默认关闭 —— 老 checkpoint 不受影响", g_c0.global_branch is None)
+    check("参数量增加约 22%", 0.15 < n_gb / n_base - 1 < 0.30,
+          f"{n_base:,} → {n_gb:,} ({n_gb / n_base - 1:+.1%})")
+    check("池化到 14×14 = ViT-B/16 的 token 数", g_gb.global_branch.tokens == 14)
+    check("输出 1×1 卷积零初始化",
+          bool((g_gb.global_branch.out.weight == 0).all()
+               and (g_gb.global_branch.out.bias == 0).all()))
+    # 这一项是零初始化的全部意义：训练起点与不加这条支路**逐位相同**
+    g_gb.load_state_dict(g_c0.state_dict(), strict=False)
+    with torch.no_grad():
+        d_gb = g_gb(z4b) * mask4
+    check("零初始化 → 起点与不加分支逐位相同（新分支必须自己挣出贡献）",
+          torch.equal(d_c0, d_gb),
+          f"最大差 {(d_c0 - d_gb).abs().max():.2e}")
+    # 分支一旦非零就必须真的起作用，否则等于白加
+    with torch.no_grad():
+        g_gb.global_branch.out.weight.normal_(0, 0.02)
+        d_gb2 = g_gb(z4b) * mask4
+    check("分支权重非零后 δ 确实改变（不是死代码）", not torch.equal(d_c0, d_gb2))
+    check("梯度能穿过全局分支",
+          _grad_flows(AnchorGenerator(eps=EPS, patch=P, global_branch=True), z4b, mask4))
 
     print("\n[7d] 输入多样性 DI（只作用于损失路径）")
     import torch.nn.functional as F

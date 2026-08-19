@@ -64,6 +64,8 @@ def resolve(args):
         "tanh_temp": cfg.get("tanh_temp", 1.0),
         "gen_input": cfg.get("gen_input", "seed"),
         "upsample": cfg.get("upsample", "nearest"),
+        "coord": cfg.get("coord", "none"),
+        "global_branch": cfg.get("global_branch", False),
     }
 
 
@@ -77,7 +79,9 @@ def main():
     generator = AnchorGenerator(eps=cfg["eps"] / 255.0, patch=cfg["patch"],
                                 tanh_temp=cfg["tanh_temp"],
                                 input_mode=cfg["gen_input"],
-                                upsample=cfg["upsample"]).to(device)
+                                upsample=cfg["upsample"],
+                                coord=cfg["coord"], coord_source=scheme,
+                                global_branch=cfg["global_branch"]).to(device)
     ckpt = torch.load(args.checkpoint, map_location=device)
     generator.load_state_dict(ckpt["generator"])
     generator.eval()

@@ -74,6 +74,16 @@ def parse_args():
     p.add_argument("--weights", nargs="+", type=float, default=None,
                    help="每路的权重。默认均分（双路即 λ=0.5，与 dSVA 一致）")
     p.add_argument("--attn-layer", type=int, default=10, help="设为 -1 关掉注意力加权")
+    p.add_argument("--coord", choices=["none", "offset", "full"], default="none",
+                   help="给生成器补坐标通道（CoordConv）。offset = 加块内偏移 dx,dy；"
+                        "full = 再加绝对位置 grid_x,grid_y。"
+                        "动机：卷积平移等变，结构上表达不了密钥决定的固定偏移图。"
+                        "⚠️ full 有反向风险（绝对位置更易产出通用扰动，实测攻击力≈0），先用 offset。"
+                        "由密钥派生，恢复端能重算，不增加边信道")
+    p.add_argument("--global-branch", action="store_true",
+                   help="瓶颈处加轻量全局分支（池化到 14×14 → 2 层注意力 → 放回）。"
+                        "14×14 正好是 ViT-B/16 的 token 数。输出 1x1 卷积零初始化，"
+                        "训练起点与不加时逐位相同。约 +1.7M 参数（+22%%）")
     p.add_argument("--input-diversity", choices=["none", "resize", "shift"],
                    default="none",
                    help="训练时给损失路径加随机变换（DI-FGSM 那一路），治过拟合代理模型。"
@@ -130,8 +140,10 @@ def main():
     loss_tag = "" if args.loss == "cosine" else f"_{args.loss}"
     up_tag = "" if args.upsample == "nearest" else f"_{args.upsample}"
     di_tag = "" if args.input_diversity == "none" else f"_di{args.input_diversity}"
+    co_tag = "" if args.coord == "none" else f"_coord{args.coord}"
+    gb_tag = "_gb" if args.global_branch else ""
     run_id = (f"anchor_{tag}_m{(args.size // args.patch) ** 2}"
-              f"_eps{args.eps}{temp_tag}{in_tag}{loss_tag}{up_tag}{di_tag}"
+              f"_eps{args.eps}{temp_tag}{in_tag}{loss_tag}{up_tag}{co_tag}{gb_tag}{di_tag}"
               f"_bs{args.batch_size}_{get_timestamp()}")
     run_dir = setup_run(args.seed, args.save_dir, run_id, args=vars(args))
 
@@ -146,7 +158,9 @@ def main():
     generator = AnchorGenerator(eps=args.eps / 255.0, patch=args.patch,
                                 tanh_temp=args.tanh_temp,
                                 input_mode=args.gen_input,
-                                upsample=args.upsample).to(device)
+                                upsample=args.upsample,
+                                coord=args.coord, coord_source=scheme,
+                                global_branch=args.global_branch).to(device)
 
     # 每个代理模型一条损失。双路时 AnchorTrainer 会分别反向，显存只占一份 ViT
     criteria = []
@@ -178,6 +192,11 @@ def main():
         print(f"输入多样性: {args.input_diversity}（概率 {args.di_prob}，{extra}）"
               f"\n           只作用于损失，不进部署 —— 可逆性不受影响，评估无需传参"
               f"\n           训练损失会系统性高于 eval 损失，那是变换造成的，不是异常")
+    if args.coord != "none":
+        print(f"坐标通道 : {args.coord}（评估时会从 env.json 自动读回，别手动传）")
+    if args.global_branch:
+        n = sum(q.numel() for q in generator.global_branch.parameters())
+        print(f"全局分支 : 14×14 / 2 层 / 8 头，+{n:,} 参数（零初始化，起点等价于不加）")
     if args.upsample != "nearest":
         print(f"种子放大 : {args.upsample}（评估时会从 env.json 自动读回，别手动传）"
               f"\n           判据只能是 evaluate.py 的 ASR —— 训练损失与迁移能力负相关")

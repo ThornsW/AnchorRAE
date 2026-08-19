@@ -91,6 +91,8 @@ def resolve_scheme_args(args):
     out["tanh_temp"] = cfg.get("tanh_temp", 1.0)
     out["gen_input"] = cfg.get("gen_input", "seed")
     out["upsample"] = cfg.get("upsample", "nearest")
+    out["coord"] = cfg.get("coord", "none")
+    out["global_branch"] = cfg.get("global_branch", False)
     return out
 
 
@@ -104,7 +106,9 @@ def main():
     generator = AnchorGenerator(eps=cfg["eps"] / 255.0, patch=cfg["patch"],
                                 tanh_temp=cfg["tanh_temp"],
                                 input_mode=cfg["gen_input"],
-                                upsample=cfg["upsample"]).to(device)
+                                upsample=cfg["upsample"],
+                                coord=cfg["coord"], coord_source=scheme,
+                                global_branch=cfg["global_branch"]).to(device)
     ckpt = torch.load(args.checkpoint, map_location=device)
     generator.load_state_dict(ckpt["generator"])
     generator.eval()          # 必须 —— Dropout 和 BatchNorm 都要切走

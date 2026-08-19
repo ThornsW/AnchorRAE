@@ -9,9 +9,64 @@
 """
 
 import torch
+import torch.nn as nn
 import torch.nn.functional as F
 
-from generator import Generator
+from generator import Generator, ngf
+
+
+class GlobalBranch(nn.Module):
+    """瓶颈处的轻量全局分支：池化 → 自注意力 → 放回主干。
+
+    ## 补的是「视野」，不是「信息」
+
+    生成器是纯卷积，6 个残差块的 3×3 卷积累积起来感受野约 100×100 —— 图像左上角的
+    内容影响不到右下角的扰动。而代理模型是 ViT，从第一层起每个 token 就能看到所有
+    其他 token。这条支路给主干补上缺失的全图信息交换。
+
+    ## 为什么池化到 14×14
+
+    1. **算量**：注意力的成本是 token 数的平方。56×56 = 3136 个 token → 984 万；
+       14×14 = 196 个 token → 3.8 万，可以忽略。
+    2. **对齐**（更重要）：**196 正好是 ViT-B/16 把 224×224 切出的 token 数**。全局
+       交换发生在与代理模型完全相同的空间粒度上，不是随便挑的尺寸。
+
+    ## 输出 1×1 卷积零初始化
+
+    训练起点与不加这条支路**逐位相同** —— 支路输出恒为零，加回主干等于没加。它必须
+    在训练中自己挣出贡献。这样新分支不会一上来就把已经能工作的东西搅乱。
+    ResNet 的 zero-init residual、LoRA 都是这个套路。
+
+    ## dropout 设为 0
+
+    残差块里已经有 `Dropout(0.5)`，而项目里有一条硬记录：训练模式的 dropout 会凭空
+    制造逐图差异，把 `per_image_ratio` 顶高。再加一处随机性只会让那个指标更难读。
+    """
+
+    def __init__(self, ch: int = ngf * 4, tokens: int = 14,
+                 depth: int = 2, heads: int = 8) -> None:
+        super().__init__()
+        self.tokens = tokens
+        self.pool = nn.AdaptiveAvgPool2d(tokens)
+        self.pos = nn.Parameter(torch.zeros(1, tokens * tokens, ch))
+        layer = nn.TransformerEncoderLayer(
+            d_model=ch, nhead=heads, dim_feedforward=ch * 4,
+            dropout=0.0, batch_first=True, norm_first=True)
+        # enable_nested_tensor 对 norm_first 无效，显式关掉免得每次构造都告警
+        self.encoder = nn.TransformerEncoder(layer, num_layers=depth,
+                                             enable_nested_tensor=False)
+        self.out = nn.Conv2d(ch, ch, kernel_size=1)
+        nn.init.zeros_(self.out.weight)      # ← 零初始化：起点等价于不加这条支路
+        nn.init.zeros_(self.out.bias)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        b, c, h, w = x.shape
+        t = self.pool(x)                                    # (B, C, 14, 14)
+        t = t.flatten(2).transpose(1, 2) + self.pos         # (B, 196, C)
+        t = self.encoder(t)
+        t = t.transpose(1, 2).reshape(b, c, self.tokens, self.tokens)
+        t = F.interpolate(t, size=(h, w), mode="bilinear", align_corners=False)
+        return x + self.out(t)
 
 
 class AnchorGenerator(Generator):
@@ -70,20 +125,49 @@ class AnchorGenerator(Generator):
     # 图像角上，导致缩放比例不是整数倍，与锚点的分块几何对不上。
     _NEEDS_ALIGN = ("bilinear", "bicubic")
     UPSAMPLE_MODES = ("nearest", "bilinear", "bicubic")
+    COORD_MODES = ("none", "offset", "full")
 
     def __init__(self, eps: float, patch: int = 16, tanh_temp: float = 1.0,
-                 input_mode: str = "seed", upsample: str = "nearest") -> None:
+                 input_mode: str = "seed", upsample: str = "nearest",
+                 coord: str = "none", coord_source=None,
+                 global_branch: bool = False) -> None:
         super().__init__(inception=False)
         if input_mode not in ("seed", "image"):
             raise ValueError(f"input_mode 只能是 seed 或 image，收到 {input_mode!r}")
         if upsample not in self.UPSAMPLE_MODES:
             raise ValueError(f"upsample 只能是 {'/'.join(self.UPSAMPLE_MODES)}，"
                              f"收到 {upsample!r}")
+        if coord not in self.COORD_MODES:
+            raise ValueError(f"coord 只能是 {'/'.join(self.COORD_MODES)}，收到 {coord!r}")
+        if coord != "none" and input_mode == "image":
+            raise ValueError("coord 与 input_mode='image' 不兼容 —— 干净图输入没有"
+                             "分块结构，块内偏移无意义。天花板配置请用 coord='none'")
+        if coord != "none" and coord_source is None:
+            raise ValueError(f"coord={coord!r} 需要传 coord_source（AnchorScheme），"
+                             "坐标通道由密钥派生，必须与训练时一致")
         self.eps = eps
         self.patch = patch
         self.tanh_temp = tanh_temp
         self.input_mode = input_mode
         self.upsample = upsample
+        self.coord = coord
+
+        # 坐标通道由密钥派生，恢复端能重算 —— 所以 persistent=False，不进 state_dict，
+        # 老 checkpoint 照样能加载，新 checkpoint 也不携带冗余数据
+        off, grid = (coord_source.coord_channels(coord) if coord != "none"
+                     else (None, None))
+        self.register_buffer("coord_offset", off, persistent=False)
+        self.register_buffer("coord_grid", grid, persistent=False)
+
+        in_ch = 3 + (2 if off is not None else 0) + (2 if grid is not None else 0)
+        if in_ch != 3:                       # 换掉首层卷积以吃下多出来的通道
+            self.block1 = nn.Sequential(
+                nn.ReflectionPad2d(3),
+                nn.Conv2d(in_ch, ngf, kernel_size=7, padding=0, bias=False),
+                nn.BatchNorm2d(ngf),
+                nn.ReLU(True),
+            )
+        self.global_branch = GlobalBranch() if global_branch else None
 
     def forward(self, seed: torch.Tensor) -> torch.Tensor:
         """
@@ -101,6 +185,15 @@ class AnchorGenerator(Generator):
                   if self.upsample in self._NEEDS_ALIGN else {})
             x = F.interpolate(seed, scale_factor=self.patch,
                               mode=self.upsample, **kw)
+            if self.coord_offset is not None:
+                # 块内偏移**恒用 nearest 放大** —— 它是每块一个的离散属性，插值会把
+                # 语义抹掉（哪怕种子本身用的是 bilinear）
+                off = F.interpolate(self.coord_offset, scale_factor=self.patch,
+                                    mode="nearest")
+                x = torch.cat([x, off.expand(x.shape[0], -1, -1, -1)], dim=1)
+            if self.coord_grid is not None:
+                # 绝对位置是逐像素的，所以在放大**之后**才拼接
+                x = torch.cat([x, self.coord_grid.expand(x.shape[0], -1, -1, -1)], dim=1)
         else:
             x = seed          # 干净图已经是全分辨率，不需要上采样
 
@@ -111,6 +204,8 @@ class AnchorGenerator(Generator):
         x = self.resblock1(x)
         x = self.resblock2(x)
         x = self.resblock3(x)
+        if self.global_branch is not None:    # 全图信息交换，插在主干中段
+            x = self.global_branch(x)
         x = self.resblock4(x)
         x = self.resblock5(x)
         x = self.resblock6(x)

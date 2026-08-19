@@ -82,6 +82,61 @@ class AnchorScheme:
         z = x[:, :, ys, xs]
         return z.reshape(x.shape[0], 3, self.grid, self.grid)
 
+    def coord_channels(self, mode: str):
+        """坐标条件通道（CoordConv 那一路）。密钥一定，结果就定 —— 恢复端能重算出
+        逐位相同的张量，所以**不增加边信道，也不影响可逆性**。
+
+        ## 为什么需要它
+
+        密钥在每个 patch×patch 块里挑一个像素当锚点，每块挑的位置不同。生成器拿到
+        的只是一张马赛克缩略图，**不知道每个值采样自块内哪个位置** —— 同一个亮度出现
+        在块的左上角还是右下角，对应完全不同的局部结构。
+
+        这个偏移图是固定的（密钥定死），理论上网络可以背下来。但**卷积结构上做不到**：
+        同一套滤波器扫过整张图，在每个位置做相同的运算，无法表达「这一块是这样、
+        那一块是那样」的位置相关信息。这正是 CoordConv（Liu et al., NeurIPS 2018）
+        指出的盲区 —— 解法是别让网络去记，直接把坐标当输入通道喂进去。
+
+        Args:
+            mode: `none` / `offset`（只给块内偏移）/ `full`（再加绝对位置）。
+
+                ⚠️ **`full` 有反向风险。** 绝对位置让生成器更容易画出「第几行第几列
+                固定长这样」的图案，而这种与图像内容无关的成分定义上就是**通用扰动** ——
+                实测攻击力接近零（B 组 1.4~2.5%），且频谱诊断发现现有通用成分的 65%
+                是一张没用的网格。输入多样性实验也显示扰动越逐图指标越好。
+                **先只用 `offset`。**
+
+        Returns:
+            `(offset, grid)`，未启用的那个为 None。
+
+            - `offset` (1, 2, grid, grid)：每块的锚点在块内的偏移，归一化到 [-1, 1]。
+              **与种子同分辨率**，要跟种子一起放大。
+            - `grid` (1, 2, size, size)：每个像素的绝对位置，归一化到 [-1, 1]。
+              **是全分辨率的**，要在放大之后才拼接。
+        """
+        import torch
+
+        if mode not in ("none", "offset", "full"):
+            raise ValueError(f"coord 只能是 none/offset/full，收到 {mode!r}")
+        if mode == "none":
+            return None, None
+
+        # 块内偏移：坐标减去所属块的左上角
+        by, bx = np.divmod(np.arange(self.m), self.grid)
+        dy = self.coords[:, 0] - by * self.patch
+        dx = self.coords[:, 1] - bx * self.patch
+        span = max(self.patch - 1, 1)          # patch=1 时没有块内自由度
+        off = np.stack([dy, dx]).reshape(2, self.grid, self.grid).astype(np.float32)
+        off = off / span * 2.0 - 1.0 if self.patch > 1 else np.zeros_like(off)
+        offset = torch.from_numpy(off)[None]
+
+        if mode == "offset":
+            return offset, None
+
+        lin = np.linspace(-1.0, 1.0, self.size, dtype=np.float32)
+        gy, gx = np.meshgrid(lin, lin, indexing="ij")
+        return offset, torch.from_numpy(np.stack([gy, gx]))[None]
+
     def torch_indices(self, device=None):
         """锚点坐标的 torch 版本，配合 `seed(x, index=...)` 用。惰性导入 torch，
         这样本模块在没有 torch 的环境里照样能用。"""
