@@ -202,7 +202,7 @@ def main() -> None:
                    help="默认自动选 cuda（可用时）")
     p.add_argument("--no-window", action="store_true",
                    help="关掉 Hann 窗。默认加窗抑制边界泄漏（否则会在坐标轴上拖出十字）")
-    p.add_argument("--out", type=str, default="outputs/spectrum.json")
+    p.add_argument("--out", type=str, default="outputs/spectrum/spectrum.json")
     args = p.parse_args()
 
     set_seed(args.seed)
