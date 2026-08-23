@@ -74,6 +74,20 @@ def overflow_rate(img: torch.Tensor, delta: torch.Tensor) -> float:
     return ((raw < 0) | (raw > 1)).float().mean().item()
 
 
+@torch.no_grad()
+def adv_psnr(img: torch.Tensor, delta: torch.Tensor) -> float:
+    """受保护图相对原图的 PSNR（dB），[0,1] 尺度，含截断。
+
+    **与恢复 PSNR 是两回事**：这里量的是 x_p 与 x 的差距（≈ δ 有多大，也就是
+    隐蔽性），恢复 PSNR 量的是 x_r 与 x 的差距（只剩截断误差）。
+
+    加它是为了让 `--psnr-target` 那两个开关能在训练日志里直接验收 —— 硬约束下
+    这个数必须始终 ≥ 目标值，软约束下应当逐步爬向目标值。
+    """
+    mse = (torch.clamp(img + delta, 0.0, 1.0) - img).pow(2).mean().item()
+    return float("inf") if mse <= 0 else 10.0 * math.log10(1.0 / mse)
+
+
 def recovery_psnr_bound(overflow: float, eps: float) -> float:
     """按溢出率估算恢复 PSNR 的下界（dB），eps 用 [0,1] 尺度。
 

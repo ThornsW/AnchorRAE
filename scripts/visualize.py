@@ -33,7 +33,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 
 from anchor import AnchorScheme, protect, quantize, recover  # noqa: E402
 from anchor_data import create_dataloader  # noqa: E402
-from anchor_generator import AnchorGenerator  # noqa: E402
+from anchor_generator import AnchorGenerator, rms_cap_from  # noqa: E402
 from dsva_utils import set_seed  # noqa: E402
 
 COLUMNS = ["Original", "Anchors (extracted)", "Generator input",
@@ -95,7 +95,9 @@ def main():
                                 input_mode=gen_input,
                                 upsample=cfg.get("upsample", "nearest"),
                                 coord=cfg.get("coord", "none"), coord_source=scheme,
-                                global_branch=cfg.get("global_branch", False)).to(device)
+                                global_branch=cfg.get("global_branch", False),
+                                rms_cap=rms_cap_from(cfg),
+                                mask_source=scheme).to(device)
     generator.load_state_dict(torch.load(args.checkpoint, map_location=device)["generator"])
     generator.eval()          # 必须 —— Dropout 会让同一个种子吐出不同的 δ
 

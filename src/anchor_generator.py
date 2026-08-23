@@ -15,6 +15,21 @@ import torch.nn.functional as F
 from generator import Generator, ngf
 
 
+def rms_cap_from(cfg: dict) -> float:
+    """从 env.json / args 字典解出硬约束的 RMS 上限，未开启或走软约束时返回 0。
+
+    PSNR 与 MSE 的关系是 `PSNR = -10·log10(MSE)`（[0,1] 尺度），所以
+    目标 PSNR 对应的 RMS 上限就是 `10^(-P/20)`。例如 28 dB → 0.0398。
+
+    评估侧四个脚本（evaluate / evaluate_ssl / probe_spectrum / visualize）都调它，
+    保证「硬约束改变了 δ」这件事一定被读回 —— 不读回图就解不开。
+    """
+    target = float(cfg.get("psnr_target", 0.0) or 0.0)
+    if target <= 0 or cfg.get("psnr_mode", "hard") != "hard":
+        return 0.0
+    return 10.0 ** (-target / 20.0)
+
+
 class GlobalBranch(nn.Module):
     """瓶颈处的轻量全局分支：池化 → 自注意力 → 放回主干。
 
@@ -118,6 +133,21 @@ class AnchorGenerator(Generator):
             **不影响可逆性**：无论哪种放大方式，锚点位置的 δ 都被掩码清零，种子
             仍然从受保护图上原样读回。但**参数必须存进 env.json 并在评估时读回**，
             否则重建出的 δ 与保护时不一致，图就解不开了。
+        rms_cap: δ 的每图 RMS 上限（[0,1] 尺度），**0 = 关闭，与原来逐位等价**。
+            由 `--psnr-target` + `--psnr-mode hard` 换算而来，见 `rms_cap_from`。
+
+            **动机**：`ε·tanh` 只限制单个像素的最大值，限制不了「有多少像素同时顶到
+            上界」。实测 ε=16 时 `saturation_eps` = 0.58，也就是 58% 的像素贴着 ±ε，
+            受保护图 PSNR 只有 25.2 dB。这个上限把总能量卡住，逼生成器重新分配。
+
+            **它问的是「同样的能量，非均匀分配能不能打赢均匀分配」** —— 28 dB 对应的
+            能量恰好等于「ε≈11.6 全部用满」，所以判据是跟等能量的 ε 比 ASR，
+            跟原来的 ε 比 PSNR 没有意义。
+
+            ⚠️ **会改变 δ**，所以必须存进 env.json 并在评估时读回，否则图解不开。
+            开启时 `probe_spectrum.py` 里标着 "raw" 的那一档其实已经掩码+缩放过了。
+        mask_source: `AnchorScheme`，只在 `rms_cap > 0` 时需要 —— RMS 要在锚点清零
+            之后算才准。掩码由密钥派生，不进 state_dict。
     """
 
     # 与 F.interpolate 的 align_corners 约定对齐：非最近邻时按「像素是面积」处理，
@@ -130,7 +160,8 @@ class AnchorGenerator(Generator):
     def __init__(self, eps: float, patch: int = 16, tanh_temp: float = 1.0,
                  input_mode: str = "seed", upsample: str = "nearest",
                  coord: str = "none", coord_source=None,
-                 global_branch: bool = False) -> None:
+                 global_branch: bool = False,
+                 rms_cap: float = 0.0, mask_source=None) -> None:
         super().__init__(inception=False)
         if input_mode not in ("seed", "image"):
             raise ValueError(f"input_mode 只能是 seed 或 image，收到 {input_mode!r}")
@@ -151,6 +182,14 @@ class AnchorGenerator(Generator):
         self.input_mode = input_mode
         self.upsample = upsample
         self.coord = coord
+        if rms_cap > 0 and mask_source is None:
+            raise ValueError("rms_cap > 0 需要传 mask_source（AnchorScheme）—— RMS 必须在"
+                             "锚点清零之后算，才等于受保护图的真实误差")
+        self.rms_cap = rms_cap
+        # 掩码由密钥派生，恢复端能重算 → persistent=False，不进 state_dict
+        self.register_buffer("anchor_mask",
+                             mask_source.torch_mask() if rms_cap > 0 else None,
+                             persistent=False)
 
         # 坐标通道由密钥派生，恢复端能重算 —— 所以 persistent=False，不进 state_dict，
         # 老 checkpoint 照样能加载，新 checkpoint 也不携带冗余数据
@@ -214,7 +253,17 @@ class AnchorGenerator(Generator):
         x = self.blockf(x)
 
         # 直接产出 δ，天然落在 [-eps, eps]，不需要事后 clamp
-        return self.eps * torch.tanh(x / self.tanh_temp)
+        delta = self.eps * torch.tanh(x / self.tanh_temp)
+        if self.rms_cap > 0:
+            # 先清零锚点（部署时本来就会清），算出来的 RMS 才等于受保护图的真实误差；
+            # 再把超标的整批整体缩回去。调用方随后那次 `* mask` 是幂等的，不用改。
+            #
+            # 梯度会穿过这一步：超标时 scale = cap/rms 依赖 δ 自身，等于告诉生成器
+            # 「整体放大没用，会被缩回来」，只能去学怎么把有限的能量放对位置。
+            delta = delta * self.anchor_mask
+            rms = delta.flatten(1).pow(2).mean(1).sqrt().clamp_min(1e-12)
+            delta = delta * (self.rms_cap / rms).clamp(max=1.0).view(-1, 1, 1, 1)
+        return delta
 
 
 if __name__ == "__main__":

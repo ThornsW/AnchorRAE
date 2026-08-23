@@ -19,7 +19,7 @@ from typing import Callable
 import torch
 import torch.nn as nn
 
-from metrics import delta_stats, overflow_rate
+from metrics import adv_psnr, delta_stats, overflow_rate
 from dsva_utils import get_logger
 
 log = get_logger(__name__)
@@ -47,6 +47,18 @@ class AnchorTrainer:
             见 `src/diverse_input.py` 的模块文档。
 
             `None` 或 `mode="none"` 时是彻底的空操作，与改动前逐位等价。
+        psnr_target: 受保护图的目标 PSNR（dB），**0 = 关闭（默认），与改动前逐位等价**。
+            大于 0 时在损失里加一项 `λ·[max(0, MSE/MSE_target − 1)]²`：达标不罚，
+            超标才罚，罚的是超出比例的平方。
+
+            **这是「软」的那一版**，对应 `--psnr-mode soft`。硬的那一版在
+            `AnchorGenerator.rms_cap` 里，直接把超标的 δ 缩回去。
+
+            ⚠️ **两者的部署影响完全不同**：软约束只改变权重往哪儿收敛，δ 的生成
+            方式一个字没动，所以**评估脚本不需要读这个参数**（跟 `--input-diversity`
+            一样）；硬约束会改变 δ，必须读回。
+        psnr_lambda: 上面那个 λ。惩罚项起步约 0.5，与 `L_adv`（0.5~0.8）同量级，
+            所以 1.0 是合理起点。
     """
 
     def __init__(
@@ -58,6 +70,8 @@ class AnchorTrainer:
         optimizer: torch.optim.Optimizer,
         device: torch.device,
         diversity=None,
+        psnr_target: float = 0.0,
+        psnr_lambda: float = 1.0,
     ) -> None:
         self.generator = generator
         self.scheme = scheme
@@ -68,6 +82,11 @@ class AnchorTrainer:
         self.optimizer = optimizer
         self.device = device
         self.diversity = diversity if (diversity and diversity.enabled) else None
+        # 软 PSNR 约束：PSNR = -10·log10(MSE) → 目标 MSE = 10^(-P/10)。
+        # 0 = 关闭，与改动前逐位等价。
+        self.mse_target = 10.0 ** (-psnr_target / 10.0) if psnr_target > 0 else 0.0
+        self.psnr_lambda = psnr_lambda
+        self.last_penalty = 0.0
 
         # 坐标和掩码搬到设备上，只做一次
         self.index = scheme.torch_indices(device)
@@ -118,6 +137,22 @@ class AnchorTrainer:
             loss = crit(view(img_n), view(self.normalize(probe)))
             (w * loss).backward()                     # 只穿这一路的 ViT，然后释放
             values.append(loss.item())
+
+        if self.mse_target:
+            # 软约束：只惩罚超标的部分。用 `adv`（已经 clip 过）而不是 δ，
+            # 量的才是受保护图的真实误差，与部署口径一致。
+            #
+            # 这条不经过 ViT，图很轻，所以先 backward 再 retain_graph 让下面那步复用。
+            #
+            # ⚠️ 口径提醒：这里的 adv 来自**训练模式**，残差块的 Dropout(0.5) 会让 δ
+            # 与部署（eval 模式）不完全一致。收敛后两者差距很小（train/eval 损失差
+            # 100 步内就降到 0.0015），但**验收要看日志里的 `adv_psnr`** —— 那个数
+            # 是 eval 模式算的，才是受保护图的真实 PSNR。
+            # 硬约束没有这个问题：缩放在两种模式下都执行。
+            mse = (adv - img).pow(2).flatten(1).mean(1)
+            pen = torch.clamp(mse / self.mse_target - 1.0, min=0.0).pow(2).mean()
+            self.last_penalty = pen.item()
+            (self.psnr_lambda * pen).backward(retain_graph=True)
 
         adv.backward(probe.grad)                      # 累加的梯度一次性穿生成器
         return values, delta
@@ -200,6 +235,7 @@ class AnchorTrainer:
                     "loss_eval_mode": eval_loss,
                     # 以下全部基于 eval 模式的 δ —— 训练模式的 dropout 会污染跨图统计
                     "overflow": overflow_rate(img, eval_delta),
+                    "adv_psnr": adv_psnr(img, eval_delta),
                     **delta_stats(eval_delta, eps=getattr(self.generator, "eps", None)),
                     # 训练模式的值只留作参考，两者的差距 ≈ dropout 制造的假差异
                     "per_image_ratio_train": delta_stats(delta)["per_image_ratio"],
@@ -207,6 +243,8 @@ class AnchorTrainer:
                 }
                 if n_parts > 1:      # 双路时分别记，方便看两路是否失衡
                     rec["loss_parts"] = [p / max(n, 1) for p in running_parts]
+                if self.mse_target:  # 软 PSNR 约束：这个数掉到 0 就是已经达标
+                    rec["psnr_penalty"] = self.last_penalty
                 if torch.cuda.is_available():
                     rec["vram_gb"] = torch.cuda.max_memory_allocated() / 2**30
 
@@ -219,6 +257,7 @@ class AnchorTrainer:
                     f"  (eval {rec['loss_eval_mode']:.4f})"
                     f"  逐图占比 {rec['per_image_ratio']:.4f}"
                     f"  溢出 {rec['overflow'] * 100:.2f}%"
+                    f"  PSNR {rec['adv_psnr']:.2f}dB"
                     f"  {rec['sec_per_step']:.3f}s/步"
                 )
                 running, t0 = 0.0, time.time()

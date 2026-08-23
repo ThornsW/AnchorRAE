@@ -16,10 +16,10 @@ import torch.nn as nn
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 
 from anchor import AnchorScheme, protect, quantize, recover  # noqa: E402
-from anchor_generator import AnchorGenerator  # noqa: E402
+from anchor_generator import AnchorGenerator, rms_cap_from  # noqa: E402
 from anchor_trainer import AnchorTrainer  # noqa: E402
 from diverse_input import InputDiversity  # noqa: E402
-from metrics import delta_stats, overflow_rate, recovery_psnr_bound  # noqa: E402
+from metrics import adv_psnr, delta_stats, overflow_rate, recovery_psnr_bound  # noqa: E402
 
 EPS_INT = 10
 EPS = EPS_INT / 255
@@ -412,6 +412,101 @@ def main() -> int:
           f"高频占比 {h0:.3f} → {h_rs:.3f}")
     check("shift 基本保住频谱（所以两个变体要一起跑）", abs(h_sh - h0) < 0.02,
           f"高频占比 {h0:.3f} → {h_sh:.3f}")
+
+    print("\n[7e] PSNR 约束（硬缩放 / 软惩罚）")
+    TGT = 28.0
+    CAP = 10.0 ** (-TGT / 20.0)
+    check("默认关闭 —— 老 checkpoint 和已有实验逐位不受影响",
+          rms_cap_from({}) == 0.0 and AnchorGenerator(eps=EPS, patch=16).rms_cap == 0.0)
+    check("soft 模式不产生 rms_cap（δ 的生成方式不变，评估无需读回）",
+          rms_cap_from({"psnr_target": TGT, "psnr_mode": "soft"}) == 0.0)
+    check("hard 模式换算正确：28 dB → RMS 0.0398",
+          abs(rms_cap_from({"psnr_target": TGT, "psnr_mode": "hard"}) - CAP) < 1e-9,
+          f"{CAP:.4f}")
+    check("rms_cap > 0 却不传 mask_source 会报错",
+          _raises(lambda: AnchorGenerator(eps=EPS, patch=16, rms_cap=CAP)))
+
+    # ⚠️ 这里的生成器**没训练过**，随机权重下 tanh 还在原点附近，δ 的 RMS 只有
+    # 1e-3 量级 —— 拿 28 dB 去卡它根本卡不住，测了个寂寞。所以上限改成从这批 δ
+    # 自己的 RMS 反推，保证约束一定绑定。真实训练里 ε=16 的 RMS 是 0.0555，
+    # 28 dB 对应 0.0398，确实是绑定的。
+    EPS16 = 16 / 255
+    g_free = AnchorGenerator(eps=EPS16, patch=16).eval()
+    with torch.no_grad():
+        d_free = g_free(z) * mask
+    rms_free = d_free.flatten(1).pow(2).mean(1).sqrt()
+    CAP_T = float(rms_free.min()) * 0.5             # 一定绑定
+    TGT_T = -20.0 * math.log10(CAP_T)
+    g_cap = AnchorGenerator(eps=EPS16, patch=16, rms_cap=CAP_T, mask_source=scheme).eval()
+    g_cap.load_state_dict(g_free.state_dict())       # 同一套权重，只差约束
+    check("rms_cap 不进 state_dict，老 checkpoint 直接能加载",
+          set(g_cap.state_dict()) == set(g_free.state_dict()))
+    with torch.no_grad():
+        d_cap = g_cap(z) * mask
+    rms_cap_v = d_cap.flatten(1).pow(2).mean(1).sqrt()
+    check("约束确实绑定（每张图都被缩了，否则下面几项测了个寂寞）",
+          bool((rms_free > CAP_T).all()), f"RMS {rms_free.mean():.5f} > {CAP_T:.5f}")
+    check("硬约束把每张图的 RMS 都压到上限内", bool((rms_cap_v <= CAP_T + 1e-9).all()),
+          f"max RMS {rms_cap_v.max():.6f} ≤ {CAP_T:.6f}")
+    check("受保护图 PSNR 达标（截断只会让误差更小，所以是有保证的下界）",
+          adv_psnr(x, d_cap) >= TGT_T, f"{adv_psnr(x, d_cap):.2f} dB ≥ {TGT_T:.2f} dB")
+    check("硬约束是整体缩放，不改变 δ 的方向（形状由训练去学，不是这一步定的）",
+          torch.allclose(torch.nn.functional.cosine_similarity(
+              d_free.flatten(1), d_cap.flatten(1)), torch.ones(d_free.shape[0]), atol=1e-5))
+    check("锚点掩码照样生效（可逆性的前提）",
+          bool((d_cap[:, :, scheme.coords[:, 0], scheme.coords[:, 1]] == 0).all()))
+
+    # 可逆性的根基：δ 只能依赖锚点像素。RMS 是**逐图**算的，所以不会把别的图的
+    # 信息混进来；但万一写成整批共享一个 scale，这条就会挂 —— 这项守的就是它。
+    anchors_all = {(int(a), int(b)) for a, b in scheme.coords}
+    py, px = next((i, j) for i in range(224) for j in range(224)
+                  if (i, j) not in anchors_all)
+    xq = x.clone()
+    xq[0, :, py, px] = 1.0 - xq[0, :, py, px]
+    with torch.no_grad():
+        d_cap2 = g_cap(scheme.seed(xq, index=index)) * mask
+    check("硬约束下改非锚点像素 δ 不变（可逆性未被破坏）", torch.equal(d_cap, d_cap2))
+    with torch.no_grad():
+        d_single = g_cap(z[:1])
+        d_batch = g_cap(z)[:1]
+    check("缩放是逐图的，不受同批其他图影响", torch.allclose(d_single, d_batch, atol=1e-6))
+
+    # 软约束：δ 逐位不变，但梯度必须变。目标同样要按实际 δ 反推才卡得住。
+    def mk_psnr(target):
+        g = AnchorGenerator(eps=EPS16, patch=16)
+        g.load_state_dict(g_free.state_dict())
+        g.eval()                    # 不切 eval 的话 dropout 会让 δ 每次都不同
+        return AnchorTrainer(g, scheme, DummyLoss(), nn.Identity(),
+                             torch.optim.SGD(g.parameters(), lr=0),
+                             torch.device("cpu"), psnr_target=target)
+    TGT_S = adv_psnr(x, d_free) + 6.0      # 比现状严 6 dB → 一定超标
+    ts0, ts1 = mk_psnr(0.0), mk_psnr(TGT_S)
+    check("psnr_target=0 时 mse_target 为 0（彻底的空操作）", ts0.mse_target == 0.0)
+    with torch.no_grad():
+        check("软约束下 δ 逐位不变（不改变部署，所以评估不用读回）",
+              torch.equal(ts0.make_adv(x)[1], ts1.make_adv(x)[1]))
+    # ⚠️ 这几步走 eval 模式。训练模式的 Dropout(0.5) 会把未训练网络的 δ 放大近百倍，
+    # 惩罚项冲到 1e7，读不出信息；eval 模式确定、数字可读，测的东西一样。
+    for t in (ts0, ts1):
+        t.optimizer.zero_grad(set_to_none=True)
+        t.step(x)
+    gs0 = torch.cat([p.grad.flatten() for p in ts0.generator.parameters()
+                     if p.grad is not None])
+    gs1 = torch.cat([p.grad.flatten() for p in ts1.generator.parameters()
+                     if p.grad is not None])
+    check("软约束改变了生成器收到的梯度（开关接上了）", not torch.allclose(gs0, gs1))
+    check("梯度仍然非零、有限", bool(gs1.abs().sum() > 0 and torch.isfinite(gs1).all()))
+    check("超标时惩罚项 > 0", ts1.last_penalty > 0, f"penalty = {ts1.last_penalty:.3f}")
+    ts_hard = mk_psnr(TGT_S + 6.0)      # 再严 6 dB → 超出比例更大，惩罚必须更重
+    ts_hard.optimizer.zero_grad(set_to_none=True)
+    ts_hard.step(x)
+    check("超出得越多罚得越重（单调）", ts_hard.last_penalty > ts1.last_penalty,
+          f"{ts1.last_penalty:.3f} → {ts_hard.last_penalty:.3f}")
+    ts_lax = mk_psnr(10.0)         # 10 dB 的目标松到不可能超标
+    ts_lax.optimizer.zero_grad(set_to_none=True)
+    ts_lax.step(x)
+    check("达标时惩罚项恰好为 0（单边 hinge，不会把 δ 压过头）",
+          ts_lax.last_penalty == 0.0)
 
     print("\n[8] 评估结果可重现")
     check("抽图顺序只由 seed 决定", *dataloader_is_seeded())

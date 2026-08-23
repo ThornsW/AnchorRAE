@@ -19,6 +19,7 @@
 
 import argparse
 import json
+import math
 import sys
 from pathlib import Path
 
@@ -28,7 +29,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 
 from anchor import AnchorScheme  # noqa: E402
 from anchor_data import create_dataloader  # noqa: E402
-from anchor_generator import AnchorGenerator  # noqa: E402
+from anchor_generator import AnchorGenerator, rms_cap_from  # noqa: E402
 from dsva_utils import set_seed  # noqa: E402
 from evaluation import (PAIRING_LABELS, REVERSIBILITY_LABELS,  # noqa: E402
                         attack_metrics, build_label_map, collect,
@@ -93,6 +94,8 @@ def resolve_scheme_args(args):
     out["upsample"] = cfg.get("upsample", "nearest")
     out["coord"] = cfg.get("coord", "none")
     out["global_branch"] = cfg.get("global_branch", False)
+    # 只有 hard 模式会改变 δ，soft 模式不用读回（rms_cap_from 内部已判断）
+    out["rms_cap"] = rms_cap_from(cfg)
     return out
 
 
@@ -108,7 +111,8 @@ def main():
                                 input_mode=cfg["gen_input"],
                                 upsample=cfg["upsample"],
                                 coord=cfg["coord"], coord_source=scheme,
-                                global_branch=cfg["global_branch"]).to(device)
+                                global_branch=cfg["global_branch"],
+                                rms_cap=cfg["rms_cap"], mask_source=scheme).to(device)
     ckpt = torch.load(args.checkpoint, map_location=device)
     generator.load_state_dict(ckpt["generator"])
     generator.eval()          # 必须 —— Dropout 和 BatchNorm 都要切走
@@ -119,6 +123,9 @@ def main():
         print(f"tanh 温度  : τ = {cfg['tanh_temp']}（从 env.json 读回）")
     if cfg["upsample"] != "nearest":
         print(f"种子放大   : {cfg['upsample']}（从 env.json 读回）")
+    if cfg["rms_cap"]:
+        print(f"PSNR 约束  : 硬缩放，δ 的 RMS ≤ {cfg['rms_cap']:.4f}"
+              f"（≥ {-20 * math.log10(cfg['rms_cap']):.1f} dB，从 env.json 读回）")
     if cfg["gen_input"] == "image":
         print("⚠️ 诊断模式  : 生成器吃干净图（等价 dSVA）。**下面的可逆性数字没有意义** ——"
               "\n             这个配置本来就不可逆，只看攻击强度那几张表。")

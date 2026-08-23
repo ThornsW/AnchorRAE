@@ -3,34 +3,45 @@
     python scripts/run_batch.py                 # 训练 + 评估 + 出表
     python scripts/run_batch.py --summary-only  # 只出表（在有结果的机器上跑）
 
-## 本轮要跑什么
+## 本轮要跑什么：PSNR 约束的两种实现，加一个等能量基线
 
-**ε=16 的天花板**（`--eps 16 --gen-input image`）。
+ε=16 的软肋是对抗图 PSNR 只有 25.22 dB。原因不是 ε 大，是**几乎所有像素同时顶到
+上界**（实测 `saturation_eps` = 0.58）。`ε·tanh` 只限制单个像素的最大值，限制不了
+总能量。两种补法，各跑一组：
 
-现有的天花板 75.24% 是在 **ε=10** 下测的，而新跑出来的 ε=16 主线是 79.36%。
-两个数不在同一个扰动预算下，**不能相除算达成度**，也不能说「超过了天花板」——
-就像拿这次考试的分数去比上次考试的满分线。
+| 组 | 做法 | 改不改 δ |
+|---|---|---|
+| `--psnr-mode hard` | 生成 δ 之后，RMS 超标就整体缩回去 | **改**，评估从 env.json 读回 |
+| `--psnr-mode soft` | 损失里加 `λ·[max(0, MSE/MSE_t − 1)]²` | 不改，只影响训练 |
 
-跑完才知道加预算到底是「双方一起涨」还是「我们吃得更充分」，这决定主表用 ε=10
-还是 ε=16。
+## ⚠️ 第三组（ε=12）不能省 —— 没有它，前两组读不出任何结论
 
-> 想把 ε 曲线的达成度补全（8 / 10 / 16 三个点都有），在 `EXPERIMENTS` 里加一行
-> `("ceiling-eps8", ["--eps", "8", "--gen-input", "image"])`，再多花 55 分钟。
+28 dB 对应的扰动能量，**恰好等于「ε≈11.6 全部用满」**（RMS 0.0398，而实测
+`delta_rms/ε` 稳定在 0.885~0.908）。所以：
 
-## ⚠️ 天花板配置读数的两个注意事项
+```
+拿它跟 ε=16 比 PSNR   →  必赢，因为能量少了。这是废话
+拿它跟 ε=12 比 ASR    →  才是真问题：同样的能量，非均匀分配能不能打赢均匀分配
+```
 
-1. **可逆性数字没有意义。** `--gen-input image` 下生成器吃的是干净图，而恢复端
-   只有受保护图，**推导不出 δ**。`eval.json` 里的 `recovery_psnr` 测的是「已知 δ
-   时算术链走不走得通」，它假设你手上已经有 δ 了。`evaluate.py` 会打警告。
-2. **锚点掩码依然生效**，那 6.25% 的像素照样不被扰动。这是刻意保留的 ——
-   否则天花板会白得 6.25% 的可扰动面积，就分不清增益来自「看得多」还是「画得多」。
+**ε=12 那组的 PSNR 会落在 27.5 dB 附近，比新方案的 28 dB 略差**，也就是它用的能量
+略多一点点。所以新方案要是赢了，结论偏保守，站得更稳。
+
+判定门槛按项目实测的 run 间波动：主线 σ = 2.28，两个单次 run 相比 √2σ ≈ 3.2，
+**差距要超过 6 个点才算读得出来**（见 AGENTS.md「训练的 run 间波动」）。
+
+## 早停信号：盯 `saturation_eps`
+
+训练日志里这个数如果**没怎么降**、只是 `delta_rms` 整体缩小了，说明生成器没在重新
+分配，只是等比例缩水 —— 那就等价于直接降 ε，可以当场判负，不用等评估。
+汇总表里会把它和 `adv_psnr` 一起列出来。
 
 ## 其他
 
 **断点续跑**：进度写 `outputs/logs/batch_state.json`（沿用上一轮的文件，已完成的条目
 会被跳过）。中途挂了直接重跑本脚本。想重做某组就把它从那个 json 里删掉。
 
-**跑完自动出 ε 曲线表**，含达成度和保真度代价。
+**跑完自动出对照表并给判读**，包含饱和度这个早停信号。
 """
 
 import json
@@ -53,20 +64,28 @@ LOGDIR.mkdir(parents=True, exist_ok=True)
 STATE = LOGDIR / "batch_state.json"
 LOG = LOGDIR / f"batch_{datetime.now():%Y%m%d_%H%M%S}.log"
 
+TARGET_DB = "28"                           # 目标 PSNR，两组共用
+
 EXPERIMENTS = [
-    ("ceiling-eps16", ["--eps", "16", "--gen-input", "image"]),
+    # ⚠️ 顺序有意义：基线先跑。前两组没有它就读不出结论
+    ("eps12-baseline",    ["--eps", "12"]),
+    ("eps16-psnr28-hard", ["--eps", "16", "--psnr-target", TARGET_DB,
+                           "--psnr-mode", "hard"]),
+    ("eps16-psnr28-soft", ["--eps", "16", "--psnr-target", TARGET_DB,
+                           "--psnr-mode", "soft"]),
 ]
 
-# ε 曲线用到的 run。前三个是本方案，ceiling-* 是对应预算下的天花板。
-# eps10 用 8 月 6 日那次（论文主表用的就是它，56.80%）。
-CURVE = [
-    (8,  "eps8",           "ceiling-eps8"),
-    (10, "__eps10__",      "__ceiling10__"),
-    (16, "eps16",          "ceiling-eps16"),
+# 汇总表的行。键是 state 里的名字，`__xxx__` 是本地已有的历史 run。
+ROWS = [
+    ("ε=10（历史主表）",       "__eps10__"),
+    ("ε=16（无约束）",         "__eps16__"),
+    ("ε=12（等能量基线）★",    "eps12-baseline"),
+    ("ε=16 + 28dB 硬缩放",     "eps16-psnr28-hard"),
+    ("ε=16 + 28dB 软惩罚",     "eps16-psnr28-soft"),
 ]
 FIXED = {                                  # 不在 state 里的历史 run
-    "__eps10__":     "anchor_dino-mae_m3136_eps10_bs32_20260806_220400",
-    "__ceiling10__": "anchor_dino-mae_m3136_eps10_imagein_bs32_20260807_033508",
+    "__eps10__": "anchor_dino-mae_m3136_eps10_bs32_20260806_220400",
+    "__eps16__": "anchor_dino-mae_m3136_eps16_bs32_20260819_132113",
 }
 
 
@@ -156,6 +175,12 @@ def metrics(run_name):
     o = {"ssl": avg("A", "asr_cond"), "cos": avg("A", "cos") / 100,
          "B": avg("B", "asr_cond"),
          "AC": avg("A", "asr_cond") - avg("C", "asr_cond")}
+    ml = d / "metrics.jsonl"                 # 末步的训练侧诊断量
+    if ml.exists():
+        last = ml.read_text(encoding="utf-8").strip().splitlines()
+        if last:
+            t = json.loads(last[-1])
+            o.update(sat=t.get("saturation_eps"), rms=t.get("delta_rms"))
     sup = jload(d / "eval.json")
     if sup:
         mm = sup["metrics"]; k2 = list(mm); rv = sup["reversibility"]
@@ -167,36 +192,58 @@ def metrics(run_name):
 
 def summary(state):
     look = {**FIXED, **state}
-    print(f"\n\n{'=' * 88}\nε 曲线：攻击强度 vs 保真度\n{'=' * 88}")
-    print(f"{'ε':>4}{'本方案主线':>12}{'天花板':>10}{'达成度':>9}{'特征余弦':>10}"
-          f"{'附线ASR':>10}{'恢复PSNR':>11}{'对抗PSNR':>11}{'溢出':>8}")
-    print("-" * 88)
-    missing = []
-    for eps, own_k, ceil_k in CURVE:
-        (a, ea), (c, ec) = metrics(look.get(own_k)), metrics(look.get(ceil_k))
-        for k, e in ((own_k, ea), (ceil_k, ec)):
-            if e:
-                missing.append(f"  ε={eps:<3} {k:<16} {e}")
-        if a is None:
-            print(f"{eps:>4}{'缺数据':>12}")
+    print(f"\n\n{'=' * 108}\nPSNR 约束：同样的能量，非均匀分配打不打得赢均匀分配\n{'=' * 108}")
+    print(f"{'配置':<24}{'主线ASR':>10}{'附线ASR':>10}{'特征余弦':>10}{'对抗PSNR':>10}"
+          f"{'恢复PSNR':>10}{'溢出':>8}{'B组':>7}{'A−C':>8}{'饱和度':>8}{'δRMS':>9}")
+    print("-" * 108)
+    missing, got = [], {}
+    for label, key in ROWS:
+        a, err = metrics(look.get(key))
+        if err:
+            missing.append(f"  {label:<24} {err}")
+            print(f"{label:<24}{'缺数据':>10}")
             continue
-        ceil = f"{c['ssl']:>9.2f}%" if c else f"{'未跑':>10}"
-        rate = f"{a['ssl'] / c['ssl'] * 100:>8.1f}%" if c else f"{'—':>9}"
-        print(f"{eps:>4}{a['ssl']:>11.2f}%{ceil}{rate}{a['cos']:>10.3f}"
-              f"{a.get('sup', float('nan')):>9.2f}%{a.get('rpsnr', float('nan')):>11.2f}"
-              f"{a.get('ppsnr', float('nan')):>11.2f}{a.get('of', float('nan')):>7.2f}%")
-    print("-" * 88)
+        got[key] = a
+        nan = float("nan")
+        print(f"{label:<24}{a['ssl']:>9.2f}%{a.get('sup', nan):>9.2f}%{a['cos']:>10.3f}"
+              f"{a.get('ppsnr', nan):>10.2f}{a.get('rpsnr', nan):>10.2f}"
+              f"{a.get('of', nan):>7.2f}%{a['B']:>7.2f}{a['AC']:>8.2f}"
+              f"{a.get('sat') or nan:>8.3f}{a.get('rms') or nan:>9.4f}")
+    print("-" * 108)
     if missing:
-        print("\n⚠ 以下数据读不到（**不代表实验没跑**，多半是结果没传回本机）：")
+        print("\n⚠ 以下读不到（**不代表实验没跑**，多半是结果没传回本机）：")
         print("\n".join(missing))
-        print("  只需把对应 run 目录下的 eval_ssl.json / eval.json 拷回来即可，"
+        print("  只需把对应 run 目录下的 eval_ssl.json / eval.json / metrics.jsonl 拷回来，"
               "不用拷 last.pth（94 MB）。")
-    print("\n达成度 = 本方案 / 同预算的天花板。**必须同 ε 才能相除** —— 这正是本轮要补的。")
-    print("恢复 / 对抗 PSNR 是本方案的；天花板那一列的可逆性数字无意义（它推导不出 δ）。")
-    print("\n注：ε=10 一列用的是 8 月 6 日那次（56.80%，主表用它）。同配置跑过三次，")
-    print("    均值 54.66、σ=2.28，所以达成度也有约 ±3 个点的不确定度。")
-    print("\n判读：达成度明显高于 ε=10 → 多给的预算我们吃得比天花板充分，换主配置站得住；")
-    print("      基本持平 → 只是双方一起涨，那主表留在 ε=10（与 dSVA / RAEncoder 同预算）。")
+
+    # ---- 判读 ----
+    base = got.get("eps12-baseline")
+    print("\n" + "=" * 108 + "\n判读\n" + "=" * 108)
+    print("**只跟 ε=12 比，别跟 ε=16 比。** 28 dB 对应的能量 ≈「ε 11.6 全部用满」，")
+    print("所以跟 ε=16 比 PSNR 必赢，那是废话；跟 ε=12 比 ASR 才是真问题。")
+    print(f"门槛：主线 σ=2.28，两个单次 run 相比 √2σ≈3.2 → **差 6 个点以上才读得出**。\n")
+    if not base:
+        print("⚠ ε=12 基线还没有数，无法判读。先把它跑出来。")
+    else:
+        for label, key in ROWS[3:]:
+            a = got.get(key)
+            if not a:
+                continue
+            d = a["ssl"] - base["ssl"]
+            verdict = ("✅ 赢，非均匀分配确实有价值" if d > 6 else
+                       "❌ 输，等价于直接降 ε，砍掉" if d < -6 else
+                       "⚠️ 读不出（差距在噪声内）—— 按『没有收益』处理")
+            print(f"{label:<24} 主线 {a['ssl']:.2f}% vs 基线 {base['ssl']:.2f}%"
+                  f"  →  {d:+.2f}  {verdict}")
+        print("\n还要看两条：")
+        print("  1. **饱和度**（saturation_eps）。如果它没怎么降、只有 δRMS 缩小了，")
+        print("     说明生成器只是等比例缩水、没有重新分配 → 等价于降 ε，直接判负。")
+        print("     参考：ε=16 无约束是 0.581，ε=10 是 0.669。")
+        print("  2. **对抗 PSNR 有没有真达标**。硬缩放必须 ≥ 28.00（有数学保证）；")
+        print("     软惩罚不保证，达不到就说明 λ 太小，但**别为此重调 λ 再跑**——")
+        print("     『要调参才work』本身就是硬缩放胜出的理由。")
+        print("\n选谁留谁：两组都赢就留硬缩放（零超参、有保证、训练/部署口径一致）；")
+        print("只有一组赢就留那一组；都读不出就两个开关都保留为默认关闭的消融记录。")
 
 
 def main():
@@ -206,7 +253,7 @@ def main():
         summary(state)
         return
     total = len(EXPERIMENTS)
-    print(f"共 {total} 组，每组约 60 分钟。日志 {LOG}")
+    print(f"共 {total} 组，每组约 60 分钟（训练 55 + 评估 5）。日志 {LOG}")
     print(f"进度文件 {STATE}（中途挂了直接重跑本脚本，已完成的会跳过）\n")
 
     for i, (name, extra) in enumerate(EXPERIMENTS, 1):

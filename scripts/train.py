@@ -28,7 +28,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 
 from anchor import AnchorScheme  # noqa: E402
 from anchor_data import NORMALIZE, create_dataloader  # noqa: E402
-from anchor_generator import AnchorGenerator  # noqa: E402
+from anchor_generator import AnchorGenerator, rms_cap_from  # noqa: E402
 from anchor_losses import build_criterion  # noqa: E402
 from anchor_trainer import AnchorTrainer  # noqa: E402
 from diverse_input import InputDiversity  # noqa: E402
@@ -108,6 +108,21 @@ def parse_args():
                    help="tanh 温度 τ：δ = ε·tanh(x/τ)。1.0 = 原行为。"
                         "τ > 1 拉平曲线、缓解饱和，代价是网络可能放大 x 抵消掉，"
                         "效果看 metrics.jsonl 里的 saturation_eps")
+    p.add_argument("--psnr-target", type=float, default=0.0,
+                   help="受保护图的目标 PSNR（dB），0 = 关闭（默认，与既有实验逐位等价）。"
+                        "L∞ 只管单个像素的最大值，管不了『多少像素同时顶到上界』——"
+                        "实测 ε=16 时 58%% 的像素贴着 ±ε，所以图糊。这个开关卡住总能量，"
+                        "逼生成器把预算花在更有效的位置。建议先试 28。"
+                        "⚠️ 判据是跟**等能量的 ε** 比 ASR（28 dB ≈ ε 11.6/255），"
+                        "跟原来的 ε 比 PSNR 是废话")
+    p.add_argument("--psnr-mode", choices=["hard", "soft"], default="hard",
+                   help="hard = 生成 δ 之后直接把超标的整体缩回去。硬保证达标、零超参，"
+                        "**会改变 δ**，评估时从 env.json 自动读回；"
+                        "soft = 往损失里加惩罚项（λ 见 --psnr-lambda）。不保证达标，"
+                        "但 δ 的生成方式不变，评估不需要读回")
+    p.add_argument("--psnr-lambda", type=float, default=1.0,
+                   help="--psnr-mode soft 专用。惩罚项是 (MSE/MSE_target − 1)² 的批均值，"
+                        "起步约 0.5，与 L_adv（0.5~0.8）同量级，所以 1.0 是合理起点")
     p.add_argument("--lr", type=float, default=2e-4, help="dSVA 和 RAEncoder 都用这个值")
     p.add_argument("--max-steps", type=int, default=40000,
                    help="按步数不按 epoch。dSVA 的 1 epoch ≈ 40000 步")
@@ -142,8 +157,11 @@ def main():
     di_tag = "" if args.input_diversity == "none" else f"_di{args.input_diversity}"
     co_tag = "" if args.coord == "none" else f"_coord{args.coord}"
     gb_tag = "_gb" if args.global_branch else ""
+    ps_tag = ("" if args.psnr_target <= 0
+              else f"_psnr{args.psnr_target:g}{args.psnr_mode[0]}")   # 28h / 28s
     run_id = (f"anchor_{tag}_m{(args.size // args.patch) ** 2}"
               f"_eps{args.eps}{temp_tag}{in_tag}{loss_tag}{up_tag}{co_tag}{gb_tag}{di_tag}"
+              f"{ps_tag}"
               f"_bs{args.batch_size}_{get_timestamp()}")
     run_dir = setup_run(args.seed, args.save_dir, run_id, args=vars(args))
 
@@ -160,7 +178,9 @@ def main():
                                 input_mode=args.gen_input,
                                 upsample=args.upsample,
                                 coord=args.coord, coord_source=scheme,
-                                global_branch=args.global_branch).to(device)
+                                global_branch=args.global_branch,
+                                rms_cap=rms_cap_from(vars(args)),
+                                mask_source=scheme).to(device)
 
     # 每个代理模型一条损失。双路时 AnchorTrainer 会分别反向，显存只占一份 ViT
     criteria = []
@@ -178,7 +198,11 @@ def main():
     diversity = InputDiversity(mode=args.input_diversity, prob=args.di_prob,
                                low=args.di_low, max_shift=args.di_shift)
     trainer = AnchorTrainer(generator, scheme, criteria, NORMALIZE, optimizer, device,
-                            diversity=diversity)
+                            diversity=diversity,
+                            # 软约束走损失，硬约束走生成器 —— 只会有一条生效
+                            psnr_target=(args.psnr_target
+                                         if args.psnr_mode == "soft" else 0.0),
+                            psnr_lambda=args.psnr_lambda)
     start_step = trainer.load(args.resume) if args.resume else 0
 
     print(f"\n运行目录 : {run_dir}")
@@ -192,6 +216,17 @@ def main():
         print(f"输入多样性: {args.input_diversity}（概率 {args.di_prob}，{extra}）"
               f"\n           只作用于损失，不进部署 —— 可逆性不受影响，评估无需传参"
               f"\n           训练损失会系统性高于 eval 损失，那是变换造成的，不是异常")
+    if args.psnr_target > 0:
+        r = 10.0 ** (-args.psnr_target / 20.0)
+        # 实测 delta_rms/ε 在 0.885~0.908，取 0.9 反推等能量的 ε
+        print(f"PSNR 约束: 目标 {args.psnr_target:g} dB（{args.psnr_mode}），"
+              f"δ 的 RMS 上限 {r:.4f}，等能量的 ε ≈ {r / 0.9 * 255:.1f}/255")
+        print("           判据：跟等能量的 ε 比 ASR。跟原来的 ε 比 PSNR 是废话")
+        if args.psnr_mode == "hard":
+            print("           硬缩放会改变 δ，评估时从 env.json 自动读回，别手动传")
+        else:
+            print(f"           软惩罚 λ = {args.psnr_lambda:g}，只影响训练，评估无需传参"
+                  f"\n           不保证达标 —— 看日志里的 adv_psnr 和 psnr_penalty")
     if args.coord != "none":
         print(f"坐标通道 : {args.coord}（评估时会从 env.json 自动读回，别手动传）")
     if args.global_branch:

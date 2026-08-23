@@ -28,7 +28,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 
 from anchor import AnchorScheme  # noqa: E402
 from anchor_data import create_dataloader  # noqa: E402
-from anchor_generator import AnchorGenerator  # noqa: E402
+from anchor_generator import AnchorGenerator, rms_cap_from  # noqa: E402
 from dsva_utils import set_seed  # noqa: E402
 from evaluation import PAIRING_LABELS, collect, pairings  # noqa: E402
 from ssl_eval import SSL_ENCODERS, encode_all  # noqa: E402
@@ -66,6 +66,8 @@ def resolve(args):
         "upsample": cfg.get("upsample", "nearest"),
         "coord": cfg.get("coord", "none"),
         "global_branch": cfg.get("global_branch", False),
+        # 只有 hard 模式会改变 δ，soft 模式不用读回
+        "rms_cap": rms_cap_from(cfg),
     }
 
 
@@ -81,7 +83,8 @@ def main():
                                 input_mode=cfg["gen_input"],
                                 upsample=cfg["upsample"],
                                 coord=cfg["coord"], coord_source=scheme,
-                                global_branch=cfg["global_branch"]).to(device)
+                                global_branch=cfg["global_branch"],
+                                rms_cap=cfg["rms_cap"], mask_source=scheme).to(device)
     ckpt = torch.load(args.checkpoint, map_location=device)
     generator.load_state_dict(ckpt["generator"])
     generator.eval()
@@ -89,6 +92,7 @@ def main():
     print(f"\ncheckpoint : {args.checkpoint}（step {ckpt.get('step', '?')}）")
     print(f"锚点       : m = {scheme.m}，ε = {cfg['eps']}/255"
           + (f"，放大 {cfg['upsample']}" if cfg["upsample"] != "nearest" else "")
+          + (f"，RMS≤{cfg['rms_cap']:.4f}" if cfg["rms_cap"] else "")
           + ("　⚠️ 诊断模式（生成器吃干净图）" if cfg["gen_input"] == "image" else ""))
     print(f"随机种子   : {args.seed}")
 

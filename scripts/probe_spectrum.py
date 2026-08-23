@@ -81,7 +81,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 
 from anchor import AnchorScheme, quantize  # noqa: E402
 from anchor_data import create_dataloader  # noqa: E402
-from anchor_generator import AnchorGenerator  # noqa: E402
+from anchor_generator import AnchorGenerator, rms_cap_from  # noqa: E402
 from dsva_utils import set_seed  # noqa: E402
 
 # 跨 run 横向比较用的固定刻度
@@ -110,6 +110,8 @@ def build_generator(ckpt_path: Path, env: dict, device, scheme):
         upsample=env.get("upsample", "nearest"),
         coord=env.get("coord", "none"), coord_source=scheme,
         global_branch=env.get("global_branch", False),
+        # ⚠️ 开了硬 PSNR 约束时，下面标着 "raw" 的那一档其实已经掩码+缩放过了
+        rms_cap=rms_cap_from(env), mask_source=scheme,
     ).to(device)
     ckpt = torch.load(ckpt_path, map_location=device)
     gen.load_state_dict(ckpt["generator"])
