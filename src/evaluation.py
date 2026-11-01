@@ -126,6 +126,9 @@ def derangement(n: int, seed: int = 0) -> torch.Tensor:
     perm = torch.randperm(n, generator=g)
     fixed = (perm == torch.arange(n)).nonzero(as_tuple=True)[0]
     for i in fixed:                       # 把不动点跟下一个位置换掉
+        # 相邻两个不动点时，前一次交换已经把这个位置换走了；再换一次会造出新的不动点
+        if perm[i] != i:
+            continue
         j = (i + 1) % n
         perm[i], perm[j] = perm[j].clone(), perm[i].clone()
     assert (perm != torch.arange(n)).all(), "仍有不动点"

@@ -48,7 +48,7 @@ def get_logger(
             and os.path.abspath(getattr(h, "baseFilename", "")) == abs_file
             for h in logger.handlers
         ):
-            fh = logging.FileHandler(abs_file)
+            fh = logging.FileHandler(abs_file, encoding="utf-8")
             fh.setLevel(level)
             fh.setFormatter(logging.Formatter("%(message)s"))
             logger.addHandler(fh)

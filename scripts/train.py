@@ -68,7 +68,9 @@ def parse_args():
                         "`--model dino_vitb16 mae_vitb16`")
     p.add_argument("--vit-stride", type=int, default=16,
                    help="ViT 的 patch stride，跟锚点分块无关，别混")
-    p.add_argument("--layer", type=int, default=10, help="倒数第二层")
+    p.add_argument("--layer", type=int, nargs="+", default=[10],
+                   help="特征层，默认 10（倒数第二层）。给多个值（如 6 8 10）时各层余弦取平均，"
+                        "注意力层仍由 --attn-layer 决定")
     p.add_argument("--facet", nargs="+", default=None,
                    help="每个模型的 facet。默认按 dSVA：MAE 用 query，其余用 key")
     p.add_argument("--weights", nargs="+", type=float, default=None,
@@ -135,7 +137,13 @@ def parse_args():
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--device", type=str, default="cuda")
     p.add_argument("--save-dir", type=str, default="outputs/runs")
-    return p.parse_args()
+    p.add_argument("--run-name", type=str, default=None,
+                   help="固定运行目录名（批量脚本用），续训时写回同一目录；默认按配置 + 时间戳命名")
+    args = p.parse_args()
+    # 单层时存成整数，env.json 与既有运行完全一致
+    if len(args.layer) == 1:
+        args.layer = args.layer[0]
+    return args
 
 
 def main():
@@ -159,10 +167,13 @@ def main():
     gb_tag = "_gb" if args.global_branch else ""
     ps_tag = ("" if args.psnr_target <= 0
               else f"_psnr{args.psnr_target:g}{args.psnr_mode[0]}")   # 28h / 28s
-    run_id = (f"anchor_{tag}_m{(args.size // args.patch) ** 2}"
-              f"_eps{args.eps}{temp_tag}{in_tag}{loss_tag}{up_tag}{co_tag}{gb_tag}{di_tag}"
-              f"{ps_tag}"
-              f"_bs{args.batch_size}_{get_timestamp()}")
+    layers = args.layer if isinstance(args.layer, list) else [args.layer]
+    ly_tag = "" if layers == [10] else "_L" + "-".join(map(str, layers))
+    run_id = args.run_name or (
+        f"anchor_{tag}_m{(args.size // args.patch) ** 2}"
+        f"_eps{args.eps}{temp_tag}{in_tag}{loss_tag}{up_tag}{co_tag}{gb_tag}{di_tag}"
+        f"{ps_tag}{ly_tag}"
+        f"_bs{args.batch_size}_{get_timestamp()}")
     run_dir = setup_run(args.seed, args.save_dir, run_id, args=vars(args))
 
     device = torch.device(args.device if torch.cuda.is_available() else "cpu")
@@ -242,7 +253,7 @@ def main():
         print(f"损失     : {args.loss}（τ = {args.infonce_temp}）"
               f"　⚠️ 损失值与 cosine 不可比，好坏只能跑评估判断")
     for name, facet, w in zip(args.model, facets, weights):
-        print(f"代理模型 : {name:<14} layer {args.layer}  facet {facet:<6} 权重 {w}")
+        print(f"代理模型 : {name:<14} layer {layers}  facet {facet:<6} 权重 {w}")
     print(f"步数     : {start_step} → {args.max_steps}\n")
 
     trainer.train(loader, run_dir, max_steps=args.max_steps,

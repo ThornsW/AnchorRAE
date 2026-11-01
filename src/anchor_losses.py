@@ -91,9 +91,71 @@ class SVAInfoNCELoss(SVALoss):
         return F.log_softmax(logits, dim=1).diagonal().mean()
 
 
-def build_criterion(kind: str, model, layer: int, facet: str, attn_layer: int,
+class MultiLayerSVALoss(SVALoss):
+    """多层特征损失（IV-C-3）：各层余弦相似度取平均。
+
+    - 注意力加权统一来自 `attn_layer`（默认 10），只有特征层变化
+    - 按层**取平均**而不是求和，损失量级与单层相同，代理权重仍是 0.5/0.5
+    - 一次前向同时挂多层 hook（`ViT._register_hooks` 本来就接受层列表），
+      不为每层各跑一遍 ViT；特征后处理与 `ViT.get_feats_and_attn` 逐行一致
+
+    数学上等于对每层各建一个 `SVALoss(layer=l, attn_layer=attn_layer)` 再平均。
+    只有一层时 `build_criterion` 直接返回 `SVALoss`，与既有实验逐位相同。
+    """
+
+    def __init__(self, model, layers: list[int], facet: str, attn_layer: int):
+        super().__init__(model=model, layer=layers[0], facet=facet, attn_layer=attn_layer)
+        self.layers = list(layers)
+
+    def _extract(self, x: torch.Tensor, with_attn: bool):
+        vit = self.model
+        vit._feats = {}
+        vit._register_hooks(layers=self.layers, facet=self.facet)
+        if with_attn and self.attn_layer >= 0:
+            vit._register_hooks(layers=[self.attn_layer], facet="attn")
+        vit.model(x)
+        vit._unregister_hooks()
+
+        feats = []
+        for layer in self.layers:
+            f = vit._feats[(layer, self.facet)]          # (B, heads, t, head_dim)
+            if self.facet == "token":
+                f = f.unsqueeze(1)
+            f = f[:, :, 1:, :]                           # 去掉 CLS
+            f = f.permute(0, 2, 3, 1).flatten(start_dim=-2, end_dim=-1).unsqueeze(dim=1)
+            feats.append(f)
+        attn = vit._feats[(self.attn_layer, "attn")] if with_attn and self.attn_layer >= 0 else None
+        return feats, attn
+
+    def forward(self, img: torch.Tensor, adv: torch.Tensor) -> torch.Tensor:
+        img_feats, attn = self._extract(img, with_attn=True)
+        adv_feats, _ = self._extract(adv, with_attn=False)
+
+        if attn is not None:                              # 与 SVALoss 相同的加权
+            attn = attn.detach()[:, :, 0, 1:].mean(dim=1, keepdim=True).unsqueeze(-1) * 100
+
+        losses = []
+        for fi, fa in zip(img_feats, adv_feats):
+            if attn is not None:
+                fi, fa = fi * attn, fa * attn
+            losses.append(torch.cosine_similarity(
+                x1=fi.reshape(fi.shape[0], -1), x2=fa.reshape(fa.shape[0], -1), dim=-1,
+            ).mean())
+        return torch.stack(losses).mean()
+
+
+def build_criterion(kind: str, model, layer: int | list[int], facet: str, attn_layer: int,
                     temperature: float = 0.1) -> nn.Module:
-    """按名字造损失。`kind` 取 `cosine`（dSVA 原版）或 `infonce`。"""
+    """按名字造损失。`kind` 取 `cosine`（dSVA 原版）或 `infonce`。
+
+    `layer` 可以是列表：多于一层时用 `MultiLayerSVALoss`（只支持 cosine）。
+    """
+    layers = list(layer) if isinstance(layer, (list, tuple)) else [layer]
+    if len(layers) > 1:
+        if kind != "cosine":
+            raise ValueError("多层特征损失只实现了 cosine")
+        return MultiLayerSVALoss(model=model, layers=layers, facet=facet, attn_layer=attn_layer)
+    layer = layers[0]
     if kind == "cosine":
         return SVALoss(model=model, layer=layer, facet=facet, attn_layer=attn_layer)
     if kind == "infonce":

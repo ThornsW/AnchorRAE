@@ -177,6 +177,75 @@ def ssl_metrics(model, normalize, imgs_u8, variants: dict, labels: torch.Tensor,
     return out
 
 
+@torch.no_grad()
+def encode_variant(model, normalize, images, deltas, index, device, batch_size: int = 64):
+    """`encode` 的通用版：第 i 张图配 deltas[index[i]]（C 组错配），deltas 为 (1,…) 时广播（B 组）。
+
+    数值与 `encode` 逐位相同（同样的 `clamp(x + d/255)`），所以 A 组能复现历史结果。
+    `deltas=None` 时直接编码 `images`（SRAE 保护图、恢复图都这样传）。
+    """
+    out = []
+    for i in range(0, len(images), batch_size):
+        x = images[i:i + batch_size].to(device).float() / 255.0
+        if deltas is not None:
+            if deltas.shape[0] == 1:
+                d = deltas
+            elif index is not None:
+                d = deltas[index[i:i + batch_size]]
+            else:
+                d = deltas[i:i + batch_size]
+            x = torch.clamp(x + d.to(device).float() / 255.0, 0.0, 1.0)
+        f = model(normalize(x))
+        f = f[0] if isinstance(f, (tuple, list)) else f
+        out.append(torch.nn.functional.normalize(f.flatten(1), dim=1).cpu())
+    return torch.cat(out)
+
+
+def ssl_detailed(images, labels: torch.Tensor, variants: dict, device, targets,
+                 batch_size: int = 64) -> tuple[dict, dict]:
+    """第四章评估用：每个目标、每组的汇总指标，外加逐图结果。
+
+    Args:
+        images: (N,3,H,W) uint8 原图，同时是干净底库的来源。
+        variants: {组名: {"images": uint8 张量, "deltas": 整数扰动或 None, "index": 错配索引或 None}}
+
+    Returns:
+        (汇总, 逐图)。汇总 = {目标: {"clean_acc", 组名: {"acc","asr","asr_cond","cos"}}}；
+        逐图 = {f"{目标}/clean_ok": bool 数组, f"{目标}/{组名}/ok": …, f"{目标}/{组名}/cos": …}
+    """
+    num_classes = int(labels.max()) + 1
+    summary, per_image, seen = {}, {}, {}
+    for name in progress(targets, desc="自监督编码器"):
+        model, normalize = load_ssl_encoder(name, device)
+        fp = _fingerprint(model)
+        if fp in seen:
+            raise RuntimeError(f"{name} 和 {seen[fp]} 的权重完全相同 —— 多半是 torch.hub 缓存撞车")
+        seen[fp] = name
+
+        clean = encode_variant(model, normalize, images, None, None, device, batch_size)
+        clean_ok = knn_predict(clean, labels, clean, num_classes) == labels
+        res = {"clean_acc": clean_ok.float().mean().item()}
+        per_image[f"{name}/clean_ok"] = clean_ok.numpy()
+        for vname, v in variants.items():
+            feats = encode_variant(model, normalize, v["images"], v.get("deltas"), v.get("index"),
+                                   device, batch_size)
+            ok = knn_predict(clean, labels, feats, num_classes) == labels
+            cos = (feats * clean).sum(dim=1)
+            res[vname] = {
+                "acc": ok.float().mean().item(),
+                "asr": 1.0 - ok.float().mean().item(),
+                "asr_cond": ((clean_ok & ~ok).sum() / clean_ok.sum().clamp_min(1)).item(),
+                "cos": cos.mean().item(),
+            }
+            per_image[f"{name}/{vname}/ok"] = ok.numpy()
+            per_image[f"{name}/{vname}/cos"] = cos.numpy().astype("float16")
+        summary[name] = res
+        del model
+        if device.type == "cuda":
+            torch.cuda.empty_cache()
+    return summary, per_image
+
+
 def encode_all(imgs_u8, variants, labels, device, targets, batch_size: int = 64) -> dict:
     """对一组编码器逐个评估。加载失败的跳过，不打断整轮。
 

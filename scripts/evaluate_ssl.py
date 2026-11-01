@@ -28,9 +28,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 
 from anchor import AnchorScheme  # noqa: E402
 from anchor_data import create_dataloader  # noqa: E402
-from anchor_generator import AnchorGenerator, rms_cap_from  # noqa: E402
+from anchor_generator import AnchorGenerator  # noqa: E402
 from dsva_utils import set_seed  # noqa: E402
 from evaluation import PAIRING_LABELS, collect, pairings  # noqa: E402
+from protocol import resolve_config  # noqa: E402
 from ssl_eval import SSL_ENCODERS, encode_all  # noqa: E402
 
 
@@ -51,24 +52,8 @@ def parse_args():
 
 
 def resolve(args):
-    """锚点参数一律从训练时的 env.json 读，手动指定容易把种子搞错。"""
-    env = args.checkpoint.parent / "env.json"
-    cfg = json.loads(env.read_text(encoding="utf-8")) if env.exists() else {}
-    if not cfg:
-        print(f"⚠ 没找到 {env}，用默认值 —— 请自行确认与训练时一致")
-    return {
-        "key": cfg.get("key", "42" * 32),
-        "patch": cfg.get("patch", 16),
-        "size": cfg.get("size", 224),
-        "eps": cfg.get("eps", 10),
-        "tanh_temp": cfg.get("tanh_temp", 1.0),
-        "gen_input": cfg.get("gen_input", "seed"),
-        "upsample": cfg.get("upsample", "nearest"),
-        "coord": cfg.get("coord", "none"),
-        "global_branch": cfg.get("global_branch", False),
-        # 只有 hard 模式会改变 δ，soft 模式不用读回
-        "rms_cap": rms_cap_from(cfg),
-    }
+    """锚点参数一律从训练时的 env.json 读，实现在 `protocol.resolve_config`。"""
+    return resolve_config(args.checkpoint)
 
 
 def main():

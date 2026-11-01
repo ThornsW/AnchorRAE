@@ -605,6 +605,35 @@ def main() -> int:
     crit_attn = SVAInfoNCELoss(_FakeViT(), layer=10, facet="key", attn_layer=10)
     check("带注意力加权时形状对得上", isinstance(crit_attn(base, base.clone()).item(), float))
 
+    print("\n[R] 第四章真实恢复链路：PNG 读回 → 只从保护图重生成 δ → 恢复")
+    # 恢复端拿不到原图和原扰动；换批大小、走一遍 8 位 PNG 都不能让 δ 翻 1。
+    # 图里故意放大片 0/255，保证有截断，才能核验「误差位置 == 截断位置」
+    import tempfile
+
+    from evaluation import derangement
+    from protocol import fp32_mode
+    from recovery import anchor_recovery, deltas_from_u8
+
+    fp32_mode()
+    rs = AnchorScheme(key=bytes.fromhex("42" * 32), size=224, patch=4)
+    # 未训练的网络 δ 只有 1e-3 量级，取整后全是 0；调低 tanh 温度让 δ 顶满 ±ε
+    rg = AnchorGenerator(eps=16 / 255, patch=4, tanh_temp=1e-3).eval()
+    xr_u8 = torch.randint(0, 256, (6, 3, 224, 224), dtype=torch.uint8)
+    xr_u8[:, :, :60] = 255
+    xr_u8[:, :, 60:120] = 0
+    cpu = torch.device("cpu")
+    d_a = deltas_from_u8(rg, rs, xr_u8, cpu, batch_size=4)
+    d_b = deltas_from_u8(rg, rs, xr_u8, cpu, batch_size=1)
+    check("换批大小 δ 逐值相同", torch.equal(d_a, d_b))
+    with tempfile.TemporaryDirectory() as tmp:
+        rec, rec_img, _ = anchor_recovery(rg, rs, xr_u8, d_a, cpu, Path(tmp) / "png", batch_size=5)
+    check("PNG 往返无损", rec["png_lossless"])
+    check("重生成的 δ 与原 δ 一致", rec["delta_mismatch"] == 0, f"{rec['delta_mismatch']} 处不同")
+    check("误差位置 == 截断位置", rec["error_positions_equal_clip_positions"] and rec["clip_ratio"] > 0,
+          f"截断 {rec['clip_ratio'] * 100:.2f}%，截断外误差 {rec['error_outside_clip']}")
+    check("C 组置换没有不动点",
+          all(bool((derangement(n, s) != torch.arange(n)).all()) for n in (2, 7, 1000) for s in range(5)))
+
     failed = [n for n, ok in checks if not ok]
     print(f"\n{'=' * 60}")
     if failed:
