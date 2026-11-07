@@ -4,12 +4,16 @@
 接收方真的算得出同一个 δ。这里走完整部署路径：
 
     保护端：x → 种子 → δ → x_p = clip(x + δ) → 存成 PNG
-    接收端：读 PNG → 从 x_p 取锚点 → 用**不同的批大小**重跑生成器 → δ' → x_r = x_p − δ'
+    接收端：读 PNG → 从 x_p 取锚点 → 重跑生成器 → δ' → x_r = x_p − δ'
 
 接收端只碰 PNG 和生成器，原图和原扰动只在最后核验时用：
 
-- δ' 与 δ 逐值相同（不同批大小、读回的 8 位图都不能让它翻 1）
+- δ' 与 δ 逐值相同（读回的 8 位图不能让它翻 1）
 - 恢复错误的位置与保护时被截断的位置**逐元素**相同，截断之外误差为 0
+
+**两端都逐张生成（批大小 1）。** GPU 上换批大小，cuDNN 选的卷积算法不同，浮点结果有
+极小差别，少数值落在取整边界另一侧。实测保护端 64 张一批、接收端 7 张一批时，ImageNet-100
+的 10,000 张图里有 2,345 个值对不上（约 1.5×10⁻⁶）；两端批大小相同时为 0。
 
 调用前先 `protocol.fp32_mode()`：cuDNN 卷积默认走 TF32，δ 会在取整边界附近翻。
 """
@@ -171,13 +175,13 @@ def png_roundtrip(xp_u8: torch.Tensor, workdir: Path, keep: int = 8,
 
 @torch.no_grad()
 def anchor_recovery(generator, scheme, x_u8: torch.Tensor, d: torch.Tensor, device,
-                    workdir: Path, batch_size: int = 7, keep_dir: Path | None = None):
+                    workdir: Path, batch_size: int = 1, keep_dir: Path | None = None):
     """保护 → PNG → 读回 → 只从受保护图重生成 δ → 恢复 → 核验。
 
     Args:
         x_u8: 原图。**只用于造保护图和最后核验**，恢复本身不碰它。
         d: 保护端生成的整数扰动。**只用于核验**。
-        batch_size: 接收端重生成的批大小，故意与保护端（64）不同。
+        batch_size: 接收端重生成的批大小，与保护端相同才能逐位一致（默认两端都是 1）。
 
     Returns:
         (汇总 dict, 恢复图 uint8, 逐图 MSE)

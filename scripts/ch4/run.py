@@ -39,6 +39,12 @@ EVAL_HOURS = 0.15
 PY = sys.executable
 # 子进程一律 UTF-8：中文 Windows 默认按 GBK 写日志，碰到 ✓/❌ 这类字符会直接报错退出
 ENV = os.environ | {"PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8"}
+if os.name == "nt":
+    # 等同 `conda activate`：conda-forge 的 PyTorch 把 cuDNN 放在 Library\bin，cuDNN 再按 PATH
+    # 加载自己的子库。不激活就直接调 python.exe 时会报 "Cannot load symbol cudnnGetVersion"
+    _e = sys.prefix
+    ENV["PATH"] = os.pathsep.join([_e, rf"{_e}\Library\mingw-w64\bin", rf"{_e}\Library\usr\bin",
+                                   rf"{_e}\Library\bin", rf"{_e}\Scripts", rf"{_e}\bin", ENV.get("PATH", "")])
 
 
 def sha256(path: Path) -> str:
@@ -124,12 +130,22 @@ def execute(cmd: list[str], log: Path) -> int:
 
 
 def load_state() -> dict:
-    return json.loads(STATE.read_text(encoding="utf-8")) if STATE.exists() else {}
+    """进度记录只是留档，完成与否看结果文件。读坏了就改名留着，从空记录开始。"""
+    if not STATE.exists():
+        return {}
+    try:
+        return json.loads(STATE.read_text(encoding="utf-8"))
+    except json.JSONDecodeError:
+        STATE.replace(STATE.with_suffix(f".bad_{time.strftime('%Y%m%d_%H%M%S')}.json"))
+        return {}
 
 
 def save_state(state: dict) -> None:
+    """先写临时文件再替换：进程在写的途中被杀掉也不会留下半个文件。"""
     STATE.parent.mkdir(parents=True, exist_ok=True)
-    STATE.write_text(json.dumps(state, indent=1, ensure_ascii=False), encoding="utf-8")
+    tmp = STATE.with_suffix(".tmp")
+    tmp.write_text(json.dumps(state, indent=1, ensure_ascii=False), encoding="utf-8")
+    tmp.replace(STATE)
 
 
 def select(args) -> list[Job]:
@@ -166,16 +182,21 @@ def main():
     p.add_argument("--keep-going", action="store_true")
     p.add_argument("--log", type=Path, default=None,
                    help="本进程的输出追加写到这个文件（后台启动时用，见 windows/start.ps1）")
+    p.add_argument("--cache-dir", type=Path, default=None,
+                   help="模型权重缓存目录，TORCH_HOME / HF_HOME 指到它下面；不设则用系统默认 ~/.cache")
     args = p.parse_args()
     if args.log:
         args.log.parent.mkdir(parents=True, exist_ok=True)
         sys.stdout = sys.stderr = open(args.log, "a", encoding="utf-8", buffering=1)
+    if args.cache_dir:
+        cache = args.cache_dir.resolve()
+        ENV.update(TORCH_HOME=str(cache / "torch"), HF_HOME=str(cache / "huggingface"))
 
     jobs = select(args)
     if args.list:
         show(jobs)
         return
-    for m in {MANIFEST[j.dataset] for j in jobs}:
+    for m in {MANIFEST[j.dataset] for j in jobs if not args.train_only}:
         if not (ROOT / m).exists():
             raise SystemExit(f"缺少样本清单 {m}，先跑 scripts/ch4/make_manifests.py")
 

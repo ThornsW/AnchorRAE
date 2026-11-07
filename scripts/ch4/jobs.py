@@ -13,7 +13,9 @@
 from dataclasses import dataclass
 
 STEPS = 10000
-BASE = ("--patch", "4", "--model", "dino_vitb16", "mae_vitb16", "--max-steps", str(STEPS))
+# --ckpt-every 500：约 3 分钟存一次 last.pth，训练机中途停掉最多丢这么多
+BASE = ("--patch", "4", "--model", "dino_vitb16", "mae_vitb16", "--max-steps", str(STEPS),
+        "--ckpt-every", "500")
 DATA = {"imagenet100": "data/imagenet100/train", "caltech256": "data/caltech256/train"}
 MANIFEST = {"imagenet100": "config/ch4/imagenet100_eval.txt",
             "caltech256": "config/ch4/caltech256_eval.txt"}
@@ -65,6 +67,9 @@ H28 = (OLD + "eps16_psnr28h_bs32_20260823_232804",)
 S28 = (OLD + "eps16_psnr28s_bs32_20260824_002952",)
 
 MAIN = ("IV-A-1", "IV-A-2", "IV-B")
+# 主实验（IV-A-1）每个配置 3 次；消融（IV-C-1～4）每个配置只跑 1 次（2026-11-02 决定），
+# 种子 42，有已有运行的直接复用。消融里的默认配置用 IV-A-1 的 3 次。
+ONCE = (42,)
 IMG = ("--gen-input", "image")
 PATCH = {196: "16", 784: "8", 3136: "4", 12544: "2"}
 
@@ -85,21 +90,24 @@ for e in (10, 16):
 for e in (10, 16):
     for m in (196, 784, 12544):
         args = ("--patch", PATCH[m]) + BASE[2:] + ("--eps", str(e))
-        JOBS += group(f"in100-m{m}-e{e}", ("IV-C-1",), "imagenet100", args, 2)
+        JOBS += group(f"in100-m{m}-e{e}", ("IV-C-1",), "imagenet100", args, 2, seeds=ONCE)
 
 # ---- IV-C-2 代理组合（双代理即 in100-anchor-e16）----
 for proxy, hours in (("dino_vitb16", 0.6), ("mae_vitb16", 0.6)):
     args = ("--patch", "4", "--model", proxy, "--max-steps", str(STEPS), "--eps", "16")
-    JOBS += group(f"in100-{proxy.split('_')[0]}-e16", ("IV-C-2",), "imagenet100", args, 3, hours)
+    JOBS += group(f"in100-{proxy.split('_')[0]}-e16", ("IV-C-2",), "imagenet100", args, 3, hours,
+                  seeds=ONCE)
 
 # ---- IV-C-4 预算与感知惩罚（ε=10/16 无惩罚即默认配置）----
-JOBS += group("in100-anchor-e8", ("IV-C-4",), "imagenet100", BASE + ("--eps", "8"), 4, reuse=E8)
-JOBS += group("in100-anchor-e12", ("IV-C-4",), "imagenet100", BASE + ("--eps", "12"), 4, reuse=E12)
+JOBS += group("in100-anchor-e8", ("IV-C-4",), "imagenet100", BASE + ("--eps", "8"), 4, reuse=E8,
+              seeds=ONCE)
+JOBS += group("in100-anchor-e12", ("IV-C-4",), "imagenet100", BASE + ("--eps", "12"), 4, reuse=E12,
+              seeds=ONCE)
 PSNR = ("--eps", "16", "--psnr-target", "28", "--psnr-lambda", "1.0")
 JOBS += group("in100-psnr28h-e16", ("IV-C-4",), "imagenet100", BASE + PSNR + ("--psnr-mode", "hard"),
-              4, reuse=H28)
+              4, reuse=H28, seeds=ONCE)
 JOBS += group("in100-psnr28s-e16", ("IV-C-4",), "imagenet100", BASE + PSNR + ("--psnr-mode", "soft"),
-              4, reuse=S28)
+              4, reuse=S28, seeds=ONCE)
 
 # ---- SRAE（IV-B 基线）：Caltech 复用复现模型，ImageNet-100 训 1 次 ----
 JOBS.append(Job(id="srae-c256", group="srae-c256", sections=("IV-B",), dataset="caltech256",
@@ -111,7 +119,7 @@ JOBS.append(Job(id="srae-in100", group="srae-in100", sections=("IV-B",), dataset
 # ---- IV-C-3 特征层（最后执行；层 10 即 in100-anchor-e16）----
 for layers in (("6",), ("8",), ("6", "8", "10")):
     JOBS += group(f"in100-L{'-'.join(layers)}-e16", ("IV-C-3",), "imagenet100",
-                  BASE + ("--eps", "16", "--layer") + layers, 6, hours=1.1)
+                  BASE + ("--eps", "16", "--layer") + layers, 6, hours=1.1, seeds=ONCE)
 
 # SRAE Caltech 复现模型的权重位置（见 checkpoints/srae/）
 SRAE_C256 = ("checkpoints/srae/caltech256_repro_s42/netG_epoch_150_1.pth",

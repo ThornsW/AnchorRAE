@@ -56,9 +56,11 @@ def parse_args():
     p.add_argument("--data-root", type=str, default=None, help="覆盖清单里的数据路径")
     p.add_argument("--out-dir", type=Path, default=None, help="默认为 checkpoint 所在目录")
     p.add_argument("--perm-seeds", type=int, nargs="+", default=[0, 1, 2, 3, 4])
-    p.add_argument("--gen-batch", type=int, default=64, help="保护端生成 δ 的批大小")
-    p.add_argument("--regen-batch", type=int, default=7,
-                   help="接收端重生成 δ 的批大小，故意与保护端不同")
+    p.add_argument("--gen-batch", type=int, default=64, help="读图与 SRAE 保护的批大小")
+    p.add_argument("--delta-batch", type=int, default=1,
+                   help="保护端生成 AnchorRAE δ 的批大小。两端都逐张生成：GPU 上换批大小，"
+                        "浮点结果会有极小差别，少数值在取整边界翻 1，恢复就不再逐位一致")
+    p.add_argument("--regen-batch", type=int, default=1, help="接收端重生成 δ 的批大小")
     p.add_argument("--ssl-batch", type=int, default=64)
     p.add_argument("--num-workers", type=int, default=8)
     p.add_argument("--targets", nargs="+", default=list(SSL_ENCODERS))
@@ -149,7 +151,7 @@ def main():
         print(f"checkpoint step {step}，m = {scheme.m}，ε = {cfg['eps']}/255，"
               f"生成器输入 {cfg['gen_input']}{'（不可逆诊断对照）' if not reversible else ''}")
 
-        d = deltas_from_u8(gen, scheme, imgs, device, args.gen_batch)
+        d = deltas_from_u8(gen, scheme, imgs, device, args.delta_batch)
         variants["A"] = {"images": imgs, "deltas": d}
         variants["B"] = {"images": imgs, "deltas": mean_delta(d)}
         perms = {}

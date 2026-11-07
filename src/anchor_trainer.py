@@ -182,11 +182,14 @@ class AnchorTrainer:
         return loss.item(), delta
 
     def save(self, path: str, step: int) -> None:
+        # 先写临时文件再替换：写到一半被中断也不会留下坏的 last.pth，续训不受影响
+        tmp = f"{path}.tmp"
         torch.save({
             "step": step,
             "generator": self.generator.state_dict(),
             "optimizer": self.optimizer.state_dict(),
-        }, path)
+        }, tmp)
+        os.replace(tmp, path)
         log.info(f'已保存 checkpoint -> "{path}"（step {step}）')
 
     def load(self, path: str) -> int:

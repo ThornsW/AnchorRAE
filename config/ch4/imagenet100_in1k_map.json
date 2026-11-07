@@ -1,0 +1,514 @@
+[
+ {
+  "class": "000_bittern",
+  "in1k": 133,
+  "method": "name"
+ },
+ {
+  "class": "001_conch",
+  "in1k": 112,
+  "method": "name"
+ },
+ {
+  "class": "002_indigo_bunting",
+  "in1k": 14,
+  "method": "name"
+ },
+ {
+  "class": "003_hornbill",
+  "in1k": 93,
+  "method": "name"
+ },
+ {
+  "class": "004_bee_eater",
+  "in1k": 92,
+  "method": "name"
+ },
+ {
+  "class": "005_ptarmigan",
+  "in1k": 81,
+  "method": "name"
+ },
+ {
+  "class": "006_stingray",
+  "in1k": 6,
+  "method": "name"
+ },
+ {
+  "class": "007_bald_eagle",
+  "in1k": 22,
+  "method": "name"
+ },
+ {
+  "class": "008_spiny_lobster",
+  "in1k": 123,
+  "method": "name"
+ },
+ {
+  "class": "009_flatworm",
+  "in1k": 110,
+  "method": "name"
+ },
+ {
+  "class": "010_limpkin",
+  "in1k": 135,
+  "method": "name"
+ },
+ {
+  "class": "011_sea_slug",
+  "in1k": 115,
+  "method": "name"
+ },
+ {
+  "class": "012_terrapin",
+  "in1k": 36,
+  "method": "name"
+ },
+ {
+  "class": "013_boa_constrictor",
+  "in1k": 61,
+  "method": "name"
+ },
+ {
+  "class": "014_horned_viper",
+  "in1k": 66,
+  "method": "name"
+ },
+ {
+  "class": "015_sidewinder",
+  "in1k": 68,
+  "method": "name"
+ },
+ {
+  "class": "016_axolotl",
+  "in1k": 29,
+  "method": "name"
+ },
+ {
+  "class": "017_tarantula",
+  "in1k": 76,
+  "method": "name"
+ },
+ {
+  "class": "018_black_grouse",
+  "in1k": 80,
+  "method": "name"
+ },
+ {
+  "class": "019_hammerhead",
+  "in1k": 4,
+  "method": "name"
+ },
+ {
+  "class": "020_komodo_dragon",
+  "in1k": 48,
+  "method": "name"
+ },
+ {
+  "class": "021_drake",
+  "in1k": 97,
+  "method": "name"
+ },
+ {
+  "class": "022_peacock",
+  "in1k": 84,
+  "method": "name"
+ },
+ {
+  "class": "023_hognose_snake",
+  "in1k": 54,
+  "method": "name"
+ },
+ {
+  "class": "024_dungeness_crab",
+  "in1k": 118,
+  "method": "name"
+ },
+ {
+  "class": "025_sulphur_crested_cockatoo",
+  "in1k": 89,
+  "method": "name"
+ },
+ {
+  "class": "026_green_lizard",
+  "in1k": 46,
+  "method": "name"
+ },
+ {
+  "class": "027_bustard",
+  "in1k": 138,
+  "method": "name"
+ },
+ {
+  "class": "028_wombat",
+  "in1k": 106,
+  "method": "name"
+ },
+ {
+  "class": "029_goldfish",
+  "in1k": 1,
+  "method": "name"
+ },
+ {
+  "class": "030_hummingbird",
+  "in1k": 94,
+  "method": "name"
+ },
+ {
+  "class": "031_flamingo",
+  "in1k": 130,
+  "method": "name"
+ },
+ {
+  "class": "032_magpie",
+  "in1k": 18,
+  "method": "name"
+ },
+ {
+  "class": "033_rock_crab",
+  "in1k": 119,
+  "method": "name"
+ },
+ {
+  "class": "034_crane",
+  "in1k": 134,
+  "candidates": [
+   134,
+   517
+  ],
+  "method": "vote",
+  "votes": "50/50"
+ },
+ {
+  "class": "035_tiger_shark",
+  "in1k": 3,
+  "method": "name"
+ },
+ {
+  "class": "036_common_iguana",
+  "in1k": 39,
+  "method": "name"
+ },
+ {
+  "class": "037_spoonbill",
+  "in1k": 129,
+  "method": "name"
+ },
+ {
+  "class": "038_thunder_snake",
+  "in1k": 52,
+  "method": "name"
+ },
+ {
+  "class": "039_toucan",
+  "in1k": 96,
+  "method": "name"
+ },
+ {
+  "class": "040_goose",
+  "in1k": 99,
+  "method": "name"
+ },
+ {
+  "class": "041_bulbul",
+  "in1k": 16,
+  "method": "name"
+ },
+ {
+  "class": "042_harvestman",
+  "in1k": 70,
+  "method": "name"
+ },
+ {
+  "class": "043_kite",
+  "in1k": 21,
+  "method": "name"
+ },
+ {
+  "class": "044_wolf_spider",
+  "in1k": 77,
+  "method": "name"
+ },
+ {
+  "class": "045_albatross",
+  "in1k": 146,
+  "method": "name"
+ },
+ {
+  "class": "046_great_white_shark",
+  "in1k": 2,
+  "method": "name"
+ },
+ {
+  "class": "047_black_and_gold_garden_spider",
+  "in1k": 72,
+  "method": "name"
+ },
+ {
+  "class": "048_green_snake",
+  "in1k": 55,
+  "method": "name"
+ },
+ {
+  "class": "049_crayfish",
+  "in1k": 124,
+  "candidates": [
+   123,
+   124
+  ],
+  "method": "vote",
+  "votes": "45/50"
+ },
+ {
+  "class": "050_garden_spider",
+  "in1k": 74,
+  "method": "name"
+ },
+ {
+  "class": "051_black_swan",
+  "in1k": 100,
+  "method": "name"
+ },
+ {
+  "class": "052_common_newt",
+  "in1k": 26,
+  "method": "name"
+ },
+ {
+  "class": "053_hermit_crab",
+  "in1k": 125,
+  "method": "name"
+ },
+ {
+  "class": "054_electric_ray",
+  "in1k": 5,
+  "method": "name"
+ },
+ {
+  "class": "055_great_grey_owl",
+  "in1k": 24,
+  "method": "name"
+ },
+ {
+  "class": "056_vine_snake",
+  "in1k": 59,
+  "method": "name"
+ },
+ {
+  "class": "057_american_coot",
+  "in1k": 137,
+  "method": "name"
+ },
+ {
+  "class": "058_lorikeet",
+  "in1k": 90,
+  "method": "name"
+ },
+ {
+  "class": "059_banded_gecko",
+  "in1k": 38,
+  "method": "name"
+ },
+ {
+  "class": "060_hen",
+  "in1k": 8,
+  "method": "name"
+ },
+ {
+  "class": "061_macaw",
+  "in1k": 88,
+  "method": "name"
+ },
+ {
+  "class": "062_snail",
+  "in1k": 113,
+  "method": "name"
+ },
+ {
+  "class": "063_water_ouzel",
+  "in1k": 20,
+  "method": "name"
+ },
+ {
+  "class": "064_tailed_frog",
+  "in1k": 32,
+  "method": "name"
+ },
+ {
+  "class": "065_leatherback_turtle",
+  "in1k": 34,
+  "method": "name"
+ },
+ {
+  "class": "066_redshank",
+  "in1k": 141,
+  "method": "name"
+ },
+ {
+  "class": "067_mud_turtle",
+  "in1k": 35,
+  "method": "name"
+ },
+ {
+  "class": "068_chiton",
+  "in1k": 116,
+  "method": "name"
+ },
+ {
+  "class": "069_american_alligator",
+  "in1k": 50,
+  "method": "name"
+ },
+ {
+  "class": "070_goldfinch",
+  "in1k": 11,
+  "method": "name"
+ },
+ {
+  "class": "071_red_backed_sandpiper",
+  "in1k": 140,
+  "method": "name"
+ },
+ {
+  "class": "072_scorpion",
+  "in1k": 71,
+  "method": "name"
+ },
+ {
+  "class": "073_tench",
+  "in1k": 0,
+  "method": "name"
+ },
+ {
+  "class": "074_barn_spider",
+  "in1k": 73,
+  "method": "name"
+ },
+ {
+  "class": "075_nematode",
+  "in1k": 111,
+  "method": "name"
+ },
+ {
+  "class": "076_oystercatcher",
+  "in1k": 143,
+  "method": "name"
+ },
+ {
+  "class": "077_king_snake",
+  "in1k": 56,
+  "method": "name"
+ },
+ {
+  "class": "078_whiptail",
+  "in1k": 41,
+  "method": "name"
+ },
+ {
+  "class": "079_agama",
+  "in1k": 42,
+  "method": "name"
+ },
+ {
+  "class": "080_chambered_nautilus",
+  "in1k": 117,
+  "method": "name"
+ },
+ {
+  "class": "081_sea_snake",
+  "in1k": 65,
+  "method": "name"
+ },
+ {
+  "class": "082_prairie_chicken",
+  "in1k": 83,
+  "method": "name"
+ },
+ {
+  "class": "083_black_widow",
+  "in1k": 75,
+  "method": "name"
+ },
+ {
+  "class": "084_pelican",
+  "in1k": 144,
+  "method": "name"
+ },
+ {
+  "class": "085_night_snake",
+  "in1k": 60,
+  "method": "name"
+ },
+ {
+  "class": "086_garter_snake",
+  "in1k": 57,
+  "method": "name"
+ },
+ {
+  "class": "087_sea_anemone",
+  "in1k": 108,
+  "method": "name"
+ },
+ {
+  "class": "088_wallaby",
+  "in1k": 104,
+  "method": "name"
+ },
+ {
+  "class": "089_tick",
+  "in1k": 78,
+  "method": "name"
+ },
+ {
+  "class": "090_coucal",
+  "in1k": 91,
+  "method": "name"
+ },
+ {
+  "class": "091_diamondback",
+  "in1k": 67,
+  "method": "name"
+ },
+ {
+  "class": "092_sea_lion",
+  "in1k": 150,
+  "method": "name"
+ },
+ {
+  "class": "093_loggerhead",
+  "in1k": 33,
+  "method": "name"
+ },
+ {
+  "class": "094_rooster",
+  "in1k": 7,
+  "candidates": [],
+  "method": "vote",
+  "votes": "45/50"
+ },
+ {
+  "class": "095_green_mamba",
+  "in1k": 64,
+  "method": "name"
+ },
+ {
+  "class": "096_spotted_salamander",
+  "in1k": 28,
+  "method": "name"
+ },
+ {
+  "class": "097_white_stork",
+  "in1k": 127,
+  "method": "name"
+ },
+ {
+  "class": "098_chickadee",
+  "in1k": 19,
+  "method": "name"
+ },
+ {
+  "class": "099_jellyfish",
+  "in1k": 107,
+  "method": "name"
+ }
+]
