@@ -110,37 +110,41 @@ def bar_ylim(ax) -> None:
 def fig_pairing(groups) -> None:
     rows = read("iv_a2_pairing")
     clean = {r["dataset"]: pct(r["clean_err"]) for r in read("runs")}
-    fig, axes = plt.subplots(1, 2, figsize=(COL, 2.05), sharey=True)
-    w = 0.34
+    fig, axes = plt.subplots(1, 2, figsize=(COL, 2.15), sharey=True)
+    w = 0.25
     for ax, (ds, title) in zip(axes, [("imagenet100", "(a) ImageNet-100"),
                                       ("caltech256", "(b) Caltech-256")]):
         sub = [r for r in rows if r["dataset"] == ds]
         x = np.arange(len(sub))
         for i, r in enumerate(sub):
-            a, c = pct(r["asr_A_mean"]), pct(r["asr_C_mean"])
+            a, c, b = pct(r["asr_A_mean"]), pct(r["asr_C_mean"]), pct(r["asr_B_mean"])
             runs = groups[r["group"]]
-            ax.bar(i - w / 2, a, w, color=BLUE, edgecolor="black", linewidth=0.5,
+            ax.bar(i - w, a, w, color=BLUE, edgecolor="black", linewidth=0.5,
                    yerr=pct(r["asr_A_std"]), error_kw=ERR, zorder=2,
-                   label="A: own perturbation" if i == 0 else None)
-            ax.bar(i + w / 2, c, w, color=LIGHT, edgecolor="black", linewidth=0.5, hatch="////",
+                   label="A: own" if i == 0 else None)
+            ax.bar(i, c, w, color=LIGHT, edgecolor="black", linewidth=0.5, hatch="////",
                    yerr=pct(r["asr_C_std"]), error_kw=ERR, zorder=2,
-                   label="C: deranged perturbation" if i == 0 else None)
-            dots(ax, i - w / 2, [pct(q["asr_A"]) for q in runs], w)
-            dots(ax, i + w / 2, [pct(q["asr_C"]) for q in runs], w)
-            top = a + pct(r["asr_A_std"]) + 3
-            ax.text(i, top, rf"$\Delta$={pct(r['A_minus_C_mean']):.1f}", ha="center",
-                    va="bottom", fontsize=7)
+                   label="C: deranged" if i == 0 else None)
+            ax.bar(i + w, b, w, color="white", edgecolor="black", linewidth=0.5, hatch="....",
+                   yerr=pct(r["asr_B_std"]), error_kw=ERR, zorder=2,
+                   label="B: mean" if i == 0 else None)
+            dots(ax, i - w, [pct(q["asr_A"]) for q in runs], w)
+            dots(ax, i, [pct(q["asr_C"]) for q in runs], w)
+            dots(ax, i + w, [pct(q["asr_B"]) for q in runs], w)
+            top = a + pct(r["asr_A_std"]) + 2.5
+            ax.text(i - w / 2, top, rf"$A{{-}}C$={pct(r['A_minus_C_mean']):.1f}", ha="center",
+                    va="bottom", fontsize=6.3)
         ax.axhline(clean[ds], color=GRAY, linestyle="--", linewidth=0.7, zorder=1,
-                   label="Clean (unprotected)")
+                   label="Clean")
         ax.set_xticks(x, [rf"$\epsilon$={int(float(r['eps']))}/255" for r in sub])
-        ax.set_xlim(-0.6, len(sub) - 0.4)
+        ax.set_xlim(-0.58, len(sub) - 0.42)
         ax.set_title(title, pad=3)
         bar_ylim(ax)
     axes[0].set_ylabel("ASR (%)")
     axes[1].tick_params(axis="y", which="both", labelleft=False)
     h, l = axes[0].get_legend_handles_labels()
-    leg = fig.legend(h, l, loc="lower center", ncol=3, bbox_to_anchor=(0.5, 1.0),
-                     fontsize=6.5, handlelength=1.4, columnspacing=0.9, borderpad=0.35)
+    leg = fig.legend(h, l, loc="lower center", ncol=4, bbox_to_anchor=(0.5, 1.0),
+                     fontsize=6.5, handlelength=1.2, columnspacing=0.75, borderpad=0.35)
     leg.get_frame().set_linewidth(0.5)
     fig.tight_layout(pad=0.3, w_pad=0.6)
     save(fig, "fig_iv_a2_pairing")
@@ -173,7 +177,7 @@ def fig_anchor_count() -> None:
     axes[0].set_ylim(45, 92)
     axes[1].set_ylim(0, 42)
     axes[0].set_title("(a) Attack strength", pad=3)
-    axes[1].set_title("(b) Pairing gap", pad=3)
+    axes[1].set_title("(b) Net pairing gain", pad=3)
     for ax in axes:
         ax.set_xscale("log")
         ax.xaxis.set_major_locator(FixedLocator(ms))
@@ -235,7 +239,7 @@ def fig_budget() -> None:
     ax.xaxis.set_minor_locator(NullLocator())
     ax.set_xlim(7, 17)
     ax.set_ylim(45, 90)
-    ax.set_xlabel(r"Budget $\epsilon$ (no perceptual penalty)")
+    ax.set_xlabel(r"Budget $\epsilon$ (no soft penalty)")
     ax.set_ylabel("ASR (%)")
     ax.set_title(r"(a) $\epsilon$ sweep", pad=3)
 
