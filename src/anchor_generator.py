@@ -19,7 +19,7 @@ def rms_cap_from(cfg: dict) -> float:
     PSNR 与 MSE 的关系是 `PSNR = -10·log10(MSE)`（[0,1] 尺度），所以
     目标 PSNR 对应的 RMS 上限就是 `10^(-P/20)`。例如 28 dB → 0.0398。
 
-    评估侧四个脚本（evaluate / evaluate_ssl / probe_spectrum / visualize）都调它，
+    评估侧（`protocol.resolve_config`）调它，
     保证「硬约束改变了 δ」这件事一定被读回 —— 不读回图就解不开。
     """
     target = float(cfg.get("psnr_target", 0.0) or 0.0)
@@ -115,7 +115,7 @@ class AnchorGenerator(Generator):
               块与块之间是硬边界
             - `"bilinear"` / `"bicubic"`：插值，块边界被抹平
 
-            **动机（`scripts/probe_spectrum.py` 的实测结果）**：最近邻放大的硬边界
+            **动机（δ 径向频谱的实测结果）**：最近邻放大的硬边界
             会被生成器学进 δ，在频谱上留下一个周期恰好等于 patch 的尖峰。四个 patch
             取值全部命中这个预测，天花板配置（吃干净图、不需要放大）几乎没有该尖峰，
             所以确认是放大方式造成的，不是掩码。
@@ -125,7 +125,7 @@ class AnchorGenerator(Generator):
             说约十分之一的扰动预算花在一个已知打不动模型的成分上。
 
             ⚠️ **但这只是相关性，不是因果**：表现最好的 m=3136 恰恰尖峰最强，被 m
-            本身混淆了。换成 `"bilinear"` 重训一次、比 `scripts/evaluate.py` 的
+            本身混淆了。换成 `"bilinear"` 重训一次、比较评估
             结果，是唯一能分清因果的办法。ASR 涨=有害，不变=无害，跌=反而有用。
 
             **不影响可逆性**：无论哪种放大方式，锚点位置的 δ 都被掩码清零，种子
@@ -143,7 +143,6 @@ class AnchorGenerator(Generator):
             跟原来的 ε 比 PSNR 没有意义。
 
             ⚠️ **会改变 δ**，所以必须存进 env.json 并在评估时读回，否则图解不开。
-            开启时 `probe_spectrum.py` 里标着 "raw" 的那一档其实已经掩码+缩放过了。
         mask_source: `AnchorScheme`，只在 `rms_cap > 0` 时需要 —— RMS 要在锚点清零
             之后算才准。掩码由密钥派生，不进 state_dict。
     """

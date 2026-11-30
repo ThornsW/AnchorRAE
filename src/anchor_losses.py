@@ -23,7 +23,7 @@ InfoNCE 是更强的要求。RAEncoder（CVPR 2025，Eq. 9）和 AdvCLIP 打自�
 τ=0.1、B=32 时下界约 −23.5。**两者不同量纲，数值不能对比。**
 
 而且此前的方法论结论仍然成立：**训练损失和真实迁移能力负相关，
-好坏只能跑 `evaluate.py` / `evaluate_ssl.py` 判断。**
+好坏只能靠评估（`scripts/ch4/evaluate.py`）判断。**
 
 ## 数学
 

@@ -1,7 +1,7 @@
 """下载 ImageNet-100 并转成 ImageFolder 结构。
 
 HuggingFace 上的 ImageNet-100 是 parquet 分片，而本项目全部按 ImageFolder 组织
-（`anchor_data.py`、`probe_dataset.py`、`probe_seed.py` 都走目录）。这个脚本一次性
+（`anchor_data.py` 走目录）。这个脚本一次性
 转换好，后面不用再碰 parquet。
 
 **数据源选择很关键**：
@@ -102,8 +102,6 @@ def main():
         print(f"  完成：{counter[0]} 张，{len(class_dirs)} 类 → {out_root}")
 
     print(f"\n转换完成。接下来：\n"
-          f"  python scripts/probe_dataset.py {args.out}/train\n"
-          f"  python scripts/probe_seed.py    {args.out}/train --patches 16\n"
           f"  python scripts/train.py --data {args.out}/train --max-steps 300")
 
 

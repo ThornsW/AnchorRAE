@@ -12,7 +12,7 @@
 `root` 是相对仓库根目录的数据路径，换机器时用 `--data-root` 覆盖即可，清单本身不变。
 清单文件的 sha256 写进每份评估结果，汇总时据此判断是否同一批图。
 
-ImageNet-100 的清单复现历史评估的选图：旧 `evaluate_ssl.py` 用
+ImageNet-100 的清单复现历史评估的选图：早期的评估脚本用
 `DataLoader(shuffle=True, generator=manual_seed(0))` 取前 10,000 张。DataLoader 建迭代器时
 会先从同一个 generator 抽一个 base seed，再由 `RandomSampler` 做 `randperm`，所以这里
 直接用同样的 DataLoader 机制生成顺序，不手写 `randperm`。
