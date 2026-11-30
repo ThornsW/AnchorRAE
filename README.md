@@ -76,3 +76,8 @@ The generator, ViT feature extraction and trainer build on
 [dSVA](https://github.com/spencerwooo/dSVA) (MIT). We thank the authors of
 [SRAE](https://github.com/zjwei-nuist/SRAE), whose official code we used for the SRAE
 baseline; that code is not included here. See `THIRD_PARTY_NOTICES.md`.
+
+## License
+
+The source code is released under the [MIT License](LICENSE). Files taken from dSVA keep
+their own MIT license; see `THIRD_PARTY_NOTICES.md`.
