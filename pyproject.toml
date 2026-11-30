@@ -13,6 +13,7 @@ dependencies = [
     "rich>=14.0",
     "jsonargparse[signatures]>=4.41",
     "scikit-image>=0.22",
+    "matplotlib>=3.8",        # scripts/visualize.py
     "pyarrow>=15.0",          # 只有 scripts/prepare_imagenet100.py 用
     "huggingface-hub>=0.20",
 ]

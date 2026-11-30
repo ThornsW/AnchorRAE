@@ -18,7 +18,7 @@ no inverse network.
 Python ≥ 3.11.
 
 ```bash
-pip install torch torchvision timm numpy pillow scipy rich "jsonargparse[signatures]" scikit-image pyarrow huggingface-hub
+pip install torch torchvision timm numpy pillow scipy rich "jsonargparse[signatures]" scikit-image matplotlib pyarrow huggingface-hub
 python scripts/smoke_test.py          # synthetic data, CPU
 ```
 
