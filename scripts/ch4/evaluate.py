@@ -71,7 +71,7 @@ def parse_args():
 
 
 def git_sha() -> str | None:
-    """代码版本。优先读 `pack.py` 打包时写入的 CODE_VERSION —— 训练机上的代码是解压覆盖的，
+    """代码版本。优先读打包发往训练机时写入的 CODE_VERSION（打包脚本不在公开仓库中） —— 训练机上的代码是解压覆盖的，
     那边仓库自己的 Git HEAD 是旧版本，不能用。"""
     f = ROOT / "CODE_VERSION"
     if f.exists():
@@ -182,7 +182,11 @@ def main():
                   f"恢复 PSNR {rec['recovery_psnr']:.2f} dB，逐值精确率 {rec['exact_value_ratio']:.4%}")
         del gen
     else:
-        from srae.attack import load_srae, srae_protect, srae_recover
+        try:
+            from srae.attack import load_srae, srae_protect, srae_recover
+        except ImportError:
+            raise SystemExit("SRAE code is not distributed with this repository (the upstream "
+                             "code has no license). See THIRD_PARTY_NOTICES.md.")
 
         netG, netR = load_srae(args.srae_g, args.srae_r, device)
         result |= {"srae_g": str(args.srae_g), "srae_r": str(args.srae_r), "reversible": True}

@@ -87,7 +87,7 @@ def collect(generator, scheme, loader, device, num_images: int):
         imgs_u8: (N, 3, H, W) uint8 原图
         deltas:  (N, 3, H, W) int8  量化后的扰动，锚点处已置零
     """
-    assert not generator.training, "评估必须在 eval() 模式下 —— 见 AGENTS.md 的 BatchNorm/Dropout 说明"
+    assert not generator.training, "评估必须在 eval() 模式下（BatchNorm/Dropout）"
 
     index = scheme.torch_indices(device)
     mask = scheme.torch_mask(device)

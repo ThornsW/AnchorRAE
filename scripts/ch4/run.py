@@ -33,6 +33,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from jobs import DATA, JOBS, MANIFEST, SRAE_C256, STEPS, Job  # noqa: E402
 
 RUNS = ROOT / "outputs" / "runs"
+# SRAE (IV-B baseline) code is not distributed; its jobs are skipped when it is absent.
+SRAE_AVAILABLE = (ROOT / "src" / "srae").is_dir() and (ROOT / "scripts" / "ch4" / "train_srae.py").exists()
 LOGS = ROOT / "outputs" / "logs" / "ch4"
 STATE = ROOT / "outputs" / "logs" / "ch4_state.json"
 EVAL_HOURS = 0.15
@@ -204,6 +206,9 @@ def main():
     for i, job in enumerate(jobs, 1):
         st = state.setdefault(job.id, {})
         print(f"[{i}/{len(jobs)}] {job.id}", flush=True)
+        if job.method == "srae" and not SRAE_AVAILABLE:
+            print("  skipped: SRAE code is not distributed (see THIRD_PARTY_NOTICES.md)", flush=True)
+            continue
         if not train_done(job, mark=True):
             if args.eval_only:
                 continue

@@ -20,7 +20,7 @@
 - 柱状图从 0 起画，有 3 次训练的柱叠加每次训练的点
 - PSNR 与 ASR 不共用双纵轴
 
-样式沿用论文现有图（论文/figures/gen_fig06_budget_tradeoff.py）：Times 字体、8 pt、
+样式沿用论文现有图：Times 字体、8 pt、
 刻度朝内、单栏宽 3.5 in。
 """
 

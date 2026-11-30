@@ -54,7 +54,7 @@ def group(gid, sections, dataset, args, phase, hours=1.0, reuse=(), seeds=(42, 4
             for k, s in enumerate(seeds, 1)]
 
 
-# 已有运行（docs/experiment-index.md「可优先复用的 10 个运行」）
+# 已有运行：第四章之前训练、直接复用的 10 个运行
 OLD = "anchor_dino-mae_m3136_"
 E10 = (OLD + "eps10_bs32_20260806_220400", OLD + "eps10_bs32_20260819_074922",
        OLD + "eps10_bs32_20260819_093554")

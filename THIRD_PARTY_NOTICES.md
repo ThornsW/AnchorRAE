@@ -49,3 +49,27 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
+
+## SRAE (not included)
+
+The Section IV-B baseline was reproduced from the official SRAE code,
+https://github.com/zjwei-nuist/SRAE (Jiawei Zhang, Jinwei Wang, Hao Wang, Xiangyang Luo,
+IEEE TCSVT 2022, doi:10.1109/TCSVT.2022.3207008). The upstream code has no license, so
+neither our adapted copy nor the trained SRAE weights are distributed. `scripts/ch4/run.py`
+skips SRAE jobs and `scripts/ch4/evaluate.py --method srae` stops with a message when the
+code is absent. Our adaptation kept the SRAE network definitions and training step, wrote
+per-epoch metrics, made training resumable, and added 8-bit protect/recover functions and
+an ImageNet-100 white-box target.
+
+## Models and data used at run time (not redistributed)
+
+| Use | Source |
+|---|---|
+| Surrogate DINO ViT-B/16 | `torch.hub` `facebookresearch/dino:main` |
+| Surrogate MAE ViT-B/16 | `timm` `timm/vit_base_patch16_224.mae` |
+| Target encoders (evaluation only) | `torch.hub` `facebookresearch/dino:main` (`dino_resnet50`), `facebookresearch/swav:main`, `facebookresearch/barlowtwins:main`, `facebookresearch/vicreg:main` (all `resnet50`) |
+| ImageNet-100 | Hugging Face `ilee0022/ImageNet100` (ImageNet terms of use) |
+| Caltech-256 | Caltech Data, `256_ObjectCategories` |
+
+These are downloaded by the scripts and remain under their own licenses and terms.
+`config/ch4/` contains only file names and labels of the images used.

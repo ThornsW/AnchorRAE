@@ -6,7 +6,7 @@ ImageNet-100 这类按类别分文件夹的数据集用不了，所以另起一�
 
 预处理沿用 dSVA 的 `Resize(256) → CenterCrop(224) → ToTensor`，全程确定性。
 `augment=True` 会换成随机裁剪 + 翻转 —— 只在小数据集上需要（同一张图会被反复
-看到几十上百遍），ImageNet-100 规模下默认关闭，见 AGENTS.md。
+看到几十上百遍），ImageNet-100 规模下默认关闭。
 """
 
 import torchvision.transforms as T
